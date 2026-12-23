@@ -16,7 +16,7 @@
 </head>
 <body>
 <main>
-  <header><img src="/icon-192.png" alt="" width="36" height="36"><h1>Parcel</h1><span id="who"></span></header>
+  <header><img src="/icon-192.png" alt="" width="36" height="36"><h1>Parcel</h1></header>
   <p id="msg" role="status" hidden></p>
 
   <section id="install" hidden>
@@ -44,20 +44,24 @@
   </section>
 
   <div id="home" hidden>
+    <div id="self"><span class="avatar" id="selfIcon"></span><div><small>This device</small><b id="selfName"></b></div></div>
     <section id="notify" hidden><p>Get a notification when a file arrives on this device.</p><button class="primary" id="enable">Turn on notifications</button></section>
-    <section>
-      <h2>Send</h2>
-      <fieldset><legend>To</legend><div id="targets"></div></fieldset>
-      <label id="drop" for="file"><b>Choose files</b><span>or drop them here · up to 100 MB each</span></label>
-      <input id="file" type="file" multiple class="sr">
-      <div id="progress" hidden><p id="progressText"></p><progress id="bar" max="1" value="0"></progress></div>
-    </section>
-    <section><h2>Files</h2><ul id="files"></ul></section>
-    <section><h2>Devices</h2><ul id="devices"></ul>
-      <button id="add">Add a device</button>
-      <div id="pairing" hidden><div id="qr"></div><p class="code" id="pairCode"></p>
-        <p class="dim">In Parcel on the other device, scan this or type the code. It works once and lasts 10 minutes. Don't share it: it gives access to your files.</p></div>
-    </section>
+    <div class="cols">
+      <section id="group">
+        <h2>Your devices</h2>
+        <fieldset><legend id="hint"></legend><div id="targets"></div></fieldset>
+        <button id="add">Add a device</button>
+        <div id="pairing" hidden><div id="qr"></div><p class="code" id="pairCode"></p>
+          <p class="dim">In Parcel on the other device, scan this or type the code. It works once and lasts 10 minutes. Don't share it: it gives access to your files.</p></div>
+        <details id="manage"><summary>Manage devices</summary><ul id="devices"></ul></details>
+      </section>
+      <div>
+        <input id="file" type="file" multiple class="sr">
+        <label id="drop" for="file"><span id="dropIcon"></span><b>Drop files here</b><span id="dropTo"></span></label>
+        <section id="progress" hidden><p id="progressText"></p><progress id="bar" max="1" value="0"></progress></section>
+        <section><h2>Files</h2><ul id="files"></ul></section>
+      </div>
+    </div>
   </div>
 </main>
 <script src="/vendor/qrcode.js"></script>

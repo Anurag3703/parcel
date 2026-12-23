@@ -9,6 +9,15 @@ function say(text, bad = false) { $("msg").textContent = text; $("msg").classNam
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { console.error(e); say(e.message || "Something went wrong.", true); } };
 function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
 const size = (n) => n < 1e3 ? `${n} B` : n < 1e6 ? `${Math.round(n / 1e3)} KB` : `${(n / 1e6).toFixed(1)} MB`;
+const SVG = {
+  phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/>',
+  tablet: '<rect x="4.5" y="2.5" width="15" height="19" rx="2.2"/><path d="M11 18.5h2"/>',
+  computer: '<rect x="4" y="4.5" width="16" height="11" rx="1.6"/><path d="M2 19.5h20"/>',
+  upload: '<path d="M12 15.5V4M7.5 8.5 12 4l4.5 4.5M4 14.5V18a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5"/>',
+};
+const icon = (k) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG[k]}</svg>`;
+const kind = (name) => /pad|tab/i.test(name) ? "tablet" : /phone|pixel|galaxy|mobile/i.test(name) ? "phone" : "computer";
+const isOpen = (d) => Date.now() - d.seen < 12e4; // an open app checks in every 30-60 seconds
 function ago(t) { const m = Math.floor((Date.now() - t) / 6e4); return m < 2 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`; }
 
 async function call(method, path, data, raw) {
@@ -191,15 +200,26 @@ async function renderFiles() {
   $("files").replaceChildren(...(rows.length ? rows : [el("li", { className: "dim" }, "Nothing here yet.")]));
   document.querySelector(".hit")?.scrollIntoView({ block: "center" });
 }
+function describeTargets() {
+  const all = state.devices.filter((d) => d.id !== me.id), on = all.filter((d) => !unchecked.has(d.id));
+  $("hint").textContent = all.length ? "Tap to choose who gets the file." : "Just this one so far. Add another to start sending.";
+  $("dropTo").textContent = on.length ? `or click to choose · sends to ${on.map((d) => d.name).join(", ")}` : all.length ? "Choose a device first" : "Add another device first";
+}
 async function refresh() {
   state = await (await call("GET", "me")).json();
   const others = state.devices.filter((d) => d.id !== me.id);
-  $("who").textContent = state.devices.find((d) => d.id === me.id)?.name || "";
-  $("targets").replaceChildren(...(others.length ? others.map((d) => {
-    const i = el("input", { type: "checkbox", value: d.id, checked: !unchecked.has(d.id) });
-    i.onchange = () => i.checked ? unchecked.delete(d.id) : unchecked.add(d.id);
-    return el("label", {}, i, d.name);
-  }) : [el("span", { className: "dim" }, "Add another device below to start sending.")]));
+  const self = state.devices.find((d) => d.id === me.id)?.name || "";
+  $("selfName").textContent = self; $("selfIcon").innerHTML = icon(kind(self));
+  const focused = document.activeElement?.closest("#targets") && document.activeElement.value;
+  $("targets").replaceChildren(...others.map((d) => {
+    const i = el("input", { type: "checkbox", value: d.id, checked: !unchecked.has(d.id), className: "sr" });
+    i.onchange = () => { i.checked ? unchecked.delete(d.id) : unchecked.add(d.id); describeTargets(); };
+    return el("label", { className: "device" }, i,
+      el("span", { className: `avatar${isOpen(d) ? " open" : ""}`, innerHTML: icon(kind(d.name)) }),
+      el("b", {}, d.name), el("small", {}, isOpen(d) ? "Open now" : `Seen ${ago(d.seen)}`));
+  }));
+  if (focused) document.querySelector(`#targets input[value="${focused}"]`)?.focus();
+  describeTargets();
   $("devices").replaceChildren(...state.devices.map((d) => {
     const mine = d.id === me.id, b = el("button", { textContent: "Remove", ariaLabel: `Remove ${d.name}` });
     b.onclick = guard(async () => {
@@ -217,7 +237,6 @@ async function start() {
   const hash = new URLSearchParams(location.hash.slice(1));
   const needInstall = ios && !standalone && !me;
   show("home", !!me); show("install", needInstall); show("welcome", !me && !needInstall); show("pairing", false);
-  $("who").textContent = "";
   if (!me) {
     $("name").value ||= /iPhone/.test(navigator.userAgent) ? "iPhone" : ios ? "iPad" : /Mac/.test(navigator.platform) ? "Mac" : "My device";
     if (hash.get("pair")) $("code").value = hash.get("pair").match(/.{1,4}/g).join("-");
@@ -234,6 +253,7 @@ const quietRefresh = () => { if (me && !busy && document.visibilityState === "vi
 document.addEventListener("visibilitychange", quietRefresh);
 setInterval(quietRefresh, 30000);
 navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data.show) highlight = e.data.show; quietRefresh(); });
+$("dropIcon").innerHTML = icon("upload");
 guard(async () => {
   if (navigator.serviceWorker) { await navigator.serviceWorker.register("/sw.js"); reg = await navigator.serviceWorker.ready; }
   await start();
