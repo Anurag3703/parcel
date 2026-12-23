@@ -8,7 +8,7 @@ Private file transfer between your own devices. Files are encrypted on the sendi
 3. Cloudflare: Workers & Pages > Create application > Import a repository. Keep the project name `parcel`. Build command: empty. Deploy command: `npx wrangler deploy`.
 4. Open the Worker > Settings > Variables and Secrets > Add. Type: Secret. Name: `SETUP_CODE`. Value: at least 12 characters, private. Deploy.
 
-The database, bucket and notification keys are created automatically.
+The database and bucket named in `wrangler.jsonc` must exist in your Cloudflare account. Notification keys and tables are created automatically.
 
 ## Use
 - First device: open the site, choose "This is my first device", enter the setup code.
