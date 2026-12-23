@@ -26,7 +26,7 @@ async function call(method, path, data, raw) {
   if (me) headers.Authorization = `Bearer ${me.token}`;
   if (data && !raw) { headers["Content-Type"] = "application/json"; data = JSON.stringify(data); }
   let r;
-  try { r = await fetch(`/api/${path}`, { method, headers, body: data }); }
+  try { r = await fetch(`/api/${path}`, { method, headers, body: data, signal: AbortSignal.timeout(/^transfers\/\w+\/\d+$/.test(path) ? 180000 : 20000) }); }
   catch { throw new Error("Can't reach the server. Check your connection."); }
   if (r.ok) return r;
   const err = Object.assign(new Error((await r.json().catch(() => ({}))).error || `Error ${r.status}`), { status: r.status });
@@ -646,7 +646,7 @@ async function start() {
   me = await loadIdentity();
   const hash = new URLSearchParams(location.hash.slice(1));
   const needInstall = ios && !standalone && !me;
-  show("home", !!me); show("front", !me); show("install", needInstall); show("welcome", !me && !needInstall);
+  show("boot", false); show("home", !!me); show("front", !me); show("install", needInstall); show("welcome", !me && !needInstall);
   if (!me) {
     $("name").value ||= /iPhone/.test(navigator.userAgent) ? "iPhone" : ios ? "iPad" : /Mac/.test(navigator.platform) ? "Mac" : "My device";
     claimed = (await (await call("GET", "status")).json()).claimed;
@@ -665,7 +665,9 @@ const quietRefresh = () => { if (me && !busy && document.visibilityState === "vi
 document.addEventListener("visibilitychange", quietRefresh);
 setInterval(quietRefresh, 20000);
 navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data.show) highlight = e.data.show; if (e.data.open === "ask") later.clear(); if (e.data.open === "devices" && me && !$("devicesDialog").open) $("openDevices").click(); quietRefresh(); });
+// The screen never waits for the notification service; that connects by itself in the background.
 guard(async () => {
-  if (navigator.serviceWorker) { await navigator.serviceWorker.register("/sw.js"); reg = await navigator.serviceWorker.ready; }
-  await start();
+  try { await start(); }
+  catch (e) { if (!me) { show("home", false); show("front", false); show("boot"); $("bootText").textContent = e.message; $("boot").classList.add("stuck"); } throw e; }
 })();
+navigator.serviceWorker?.register("/sw.js").then(() => navigator.serviceWorker.ready).then((r) => { reg = r; if (me && state) return syncPush(); }).catch((e) => console.error("notifications", e));

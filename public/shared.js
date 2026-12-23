@@ -6,7 +6,8 @@ const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const toHex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 
 function idb(mode, fn) {
-  return new Promise((res, rej) => {
+  const slow = new Promise((_, rej) => setTimeout(() => rej(new Error("The browser's storage isn't responding. Quit the browser fully and open Parcel again.")), 6000));
+  return Promise.race([slow, new Promise((res, rej) => {
     const o = indexedDB.open("parcel", 1);
     o.onupgradeneeded = () => o.result.createObjectStore("kv");
     o.onerror = () => rej(o.error);
@@ -16,7 +17,7 @@ function idb(mode, fn) {
       tx.oncomplete = () => { o.result.close(); res(r.result); };
       tx.onerror = tx.onabort = () => { o.result.close(); rej(tx.error); };
     };
-  });
+  })]);
 }
 const loadIdentity = () => idb("readonly", (s) => s.get("identity"));
 const saveIdentity = (v) => idb("readwrite", (s) => s.put(v, "identity"));
