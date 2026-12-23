@@ -26,7 +26,7 @@ ul{list-style:none;margin:0;padding:0}li{display:flex;align-items:center;gap:8px
 ol li{display:list-item;border:0;padding:4px 0}
 li:first-child{border-top:0;padding-top:0}li .info{flex:1;min-width:0;overflow-wrap:anywhere}li small{display:block;color:var(--dim)}
 li.hit{background:var(--tint);box-shadow:0 0 0 8px var(--tint)}
-#qr svg{display:block;width:220px;height:220px;margin:16px 0 10px;background:#fff;border-radius:10px}#pairCode{font-size:18px}
+#qr svg,#siteQr svg{display:block;width:220px;height:220px;margin:16px 0 10px;background:#fff;border-radius:10px}#pairCode{font-size:18px}
 video{width:100%;border-radius:10px;margin:12px 0;background:#000}
 #welcome,#install{max-width:620px;margin-inline:auto}
 #self{display:flex;align-items:center;justify-content:center;gap:14px;margin:10px 0 24px}#self b{display:block;font-size:19px;overflow-wrap:anywhere}#self small{color:var(--dim)}
@@ -45,3 +45,4 @@ video{width:100%;border-radius:10px;margin:12px 0;background:#000}
 #drop{display:grid;place-items:center;gap:4px;margin:0 0 14px;padding:44px 16px;background:var(--card);border:2px dashed var(--line);border-radius:14px;cursor:pointer;text-align:center}
 #drop b{font-size:19px}#dropTo{color:var(--dim);font-size:14px;overflow-wrap:anywhere}#drop.over{border-color:var(--accent);background:var(--tint)}
 #dropIcon{display:grid;place-items:center;width:64px;height:64px;margin-bottom:8px;border-radius:50%;background:var(--tint);color:var(--accent)}#dropIcon svg{width:30px}
+.big{width:100%;min-height:52px;font-size:17px}

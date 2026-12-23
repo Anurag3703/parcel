@@ -23,23 +23,21 @@
     <h2>Add Parcel to your Home Screen</h2>
     <p>Notifications only work from the Home Screen app.</p>
     <ol><li>Tap the Share button in Safari.</li><li>Choose <b>Add to Home Screen</b>, then <b>Add</b>.</li>
-    <li>Open Parcel from your Home Screen and pair it there.</li></ol>
+    <li>Open Parcel from your Home Screen and continue there.</li></ol>
   </section>
 
   <section id="welcome" hidden>
-    <h2>Pair this device</h2>
+    <h2 id="welcomeTitle"></h2>
+    <p id="welcomeText"></p>
     <label>Name for this device <input id="name" maxlength="40" autocomplete="off"></label>
-    <form id="pairForm">
-      <label>Pairing code <input id="code" class="code" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
-      <div class="row"><button class="primary">Pair</button><button type="button" id="scan">Scan QR code</button></div>
-    </form>
-    <div id="scanner" hidden><video id="video" playsinline muted></video><button id="stopScan">Stop scanning</button></div>
-    <details id="first"><summary>This is my first device</summary>
-      <form id="setupForm">
-        <label>Setup code <input id="setup" type="password" autocomplete="off"></label>
-        <p class="dim">The SETUP_CODE you saved in Cloudflare.</p>
-        <button>Set up</button>
+    <button class="primary big" id="passkey"></button>
+    <details id="other"><summary>Use a one-time code instead</summary>
+      <p class="dim">On a connected device, choose Add a device, then Use a one-time code.</p>
+      <form id="pairForm">
+        <label>One-time code <input id="code" class="code" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
+        <div class="row"><button>Connect</button><button type="button" id="scan">Scan QR code</button></div>
       </form>
+      <div id="scanner" hidden><video id="video" playsinline muted></video><button id="stopScan">Stop scanning</button></div>
     </details>
   </section>
 
@@ -51,8 +49,11 @@
         <h2>Your devices</h2>
         <fieldset><legend id="hint"></legend><div id="targets"></div></fieldset>
         <button id="add">Add a device</button>
-        <div id="pairing" hidden><div id="qr"></div><p class="code" id="pairCode"></p>
-          <p class="dim">In Parcel on the other device, scan this or type the code. It works once and lasts 10 minutes. Don't share it: it gives access to your files.</p></div>
+        <div id="adding" hidden><div id="siteQr"></div>
+          <p>Scan this with the other device's camera, or open <b id="siteUrl"></b>. Then tap <b>Continue with Face ID</b>.</p>
+          <button id="useCode">Use a one-time code</button>
+          <div id="pairing" hidden><div id="qr"></div><p class="code" id="pairCode"></p>
+            <p class="dim">For a device without your passkey. In Parcel there, choose Use a one-time code. It works once and lasts 10 minutes. Don't share it: it gives access to your files.</p></div></div>
         <details id="manage"><summary>Manage devices</summary><ul id="devices"></ul></details>
       </section>
       <div>

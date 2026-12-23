@@ -1,4 +1,5 @@
 import { newVapid, sendPush, validEndpoint } from "./push.js";
+import { checkClient, checkAuthData, verifyAssertion } from "./passkey.js";
 
 const DAY = 86400e3;
 const CHUNK = 8 * 1024 * 1024;
@@ -21,6 +22,8 @@ const init = (db) => (ready ??= db.batch([
   `CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, sender TEXT NOT NULL, targets TEXT NOT NULL, meta TEXT NOT NULL, size INTEGER, chunks INTEGER, status TEXT, created INTEGER, expires INTEGER)`,
   `CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS attempts (ip TEXT, at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, spki TEXT NOT NULL, wrapped TEXT NOT NULL, created INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS challenges (c TEXT PRIMARY KEY, expires INTEGER)`,
 ].map((s) => db.prepare(s))).catch((e) => { ready = null; throw e; }));
 
 async function vapidKeys(db) {
@@ -53,26 +56,49 @@ async function api(req, env, ctx) {
   };
   await init(db);
 
-  if (route === "GET status") return json({ ready: (env.SETUP_CODE || "").length >= 12 });
+  const claimed = async () => (await db.prepare("SELECT COUNT(*) n FROM passkeys").first("n")) > 0;
+  // Checks type, origin and a single-use challenge, whatever the ceremony.
+  const spend = async (clientData, type) => {
+    const c = checkClient(clientData, type, url.origin);
+    need(c, "Passkey check failed. Try again.", 403);
+    const row = await db.prepare("DELETE FROM challenges WHERE c=? AND expires>? RETURNING c").bind(c, now).first();
+    need(row, "That took too long. Try again.", 403);
+  };
 
-  if (route === "POST setup") {
-    need((env.SETUP_CODE || "").length >= 12, "Add a SETUP_CODE secret of at least 12 characters in Cloudflare first.", 503);
-    const { code, name, reset } = await body();
+  if (route === "GET status") return json({ claimed: await claimed() });
+
+  if (route === "POST challenge") {
     const ip = req.headers.get("cf-connecting-ip") || "local";
-    await db.prepare("DELETE FROM attempts WHERE at < ?").bind(now - 6e5).run();
-    // Record first, then count, so parallel guesses can't slip past the limit.
-    await db.prepare("INSERT INTO attempts VALUES (?,?)").bind(ip, now).run();
-    need(await db.prepare("SELECT COUNT(*) n FROM attempts WHERE ip=?").bind(ip).first("n") <= 8, "Too many attempts. Wait 10 minutes.", 429);
-    need(str(code, 200) && await sha(code) === await sha(env.SETUP_CODE), "That setup code isn't right.", 403);
-    need(str(name, 40), "Give this device a name.");
-    if (await db.prepare("SELECT COUNT(*) n FROM devices").first("n")) {
-      need(reset === true, "Devices are already set up.", 409);
-      await db.batch([
-        db.prepare("DELETE FROM devices"), db.prepare("DELETE FROM pairs"),
-        db.prepare("UPDATE transfers SET expires=0"),
-      ]);
-    }
+    await db.batch([
+      db.prepare("DELETE FROM attempts WHERE at < ?").bind(now - 6e5),
+      db.prepare("DELETE FROM challenges WHERE expires < ?").bind(now),
+      db.prepare("INSERT INTO attempts VALUES (?,?)").bind(ip, now),
+    ]);
+    need(await db.prepare("SELECT COUNT(*) n FROM attempts WHERE ip=?").bind(ip).first("n") <= 30, "Too many attempts. Wait 10 minutes.", 429);
+    const c = rand(32);
+    await db.prepare("INSERT INTO challenges VALUES (?,?)").bind(c, now + 3e5).run();
+    return json({ challenge: c });
+  }
+
+  // The first passkey claims this Parcel. After that, registration is closed.
+  if (route === "POST register") {
+    const { id, spki, clientData, authData, wrapped, name } = await body();
+    need(str(id, 1400) && str(spki, 400) && str(clientData, 2000) && str(authData, 4000) && str(wrapped, 200) && str(name, 40), "Bad request");
+    need(!(await claimed()), "This Parcel already has an owner.", 409);
+    await spend(clientData, "webauthn.create");
+    need(await checkAuthData(authData, url.hostname), "Passkey check failed. Try again.", 403);
+    const r = await db.prepare("INSERT INTO passkeys SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM passkeys)").bind(id, spki, wrapped, now).run();
+    need(r.meta.changes === 1, "This Parcel already has an owner.", 409);
     return json(await addDevice(db, name));
+  }
+
+  if (route === "POST login") {
+    const { id, clientData, authData, signature, name } = await body();
+    need(str(id, 1400) && str(clientData, 2000) && str(authData, 4000) && str(signature, 400) && str(name, 40), "Bad request");
+    await spend(clientData, "webauthn.get");
+    const k = await db.prepare("SELECT * FROM passkeys WHERE id=?").bind(id).first();
+    need(k && await checkAuthData(authData, url.hostname) && await verifyAssertion(k.spki, authData, clientData, signature), "That passkey doesn't belong to this Parcel.", 403);
+    return json({ ...(await addDevice(db, name)), wrapped: k.wrapped });
   }
 
   if (route === "POST claim") {

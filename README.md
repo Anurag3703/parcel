@@ -6,15 +6,15 @@ Private file transfer between your own devices. Files are encrypted on the sendi
 1. Turn on R2 in Cloudflare: Storage & databases > R2 > Overview.
 2. Upload everything in this folder to a private GitHub repository.
 3. Cloudflare: Workers & Pages > Create application > Import a repository. Keep the project name `parcel`. Build command: empty. Deploy command: `npx wrangler deploy`.
-4. Open the Worker > Settings > Variables and Secrets > Add. Type: Secret. Name: `SETUP_CODE`. Value: at least 12 characters, private. Deploy.
+4. Open the site straight away and create your passkey. The first passkey becomes the owner, and registration then closes.
 
 The database and bucket named in `wrangler.jsonc` must exist in your Cloudflare account. Notification keys and tables are created automatically.
 
 ## Use
-- First device: open the site, choose "This is my first device", enter the setup code.
-- Other devices: "Add a device" on a paired one, then scan or type the code.
-- iPhone/iPad (16.4+): add to the Home Screen first, open it from there, then pair.
-- Lost every device: use the setup code again to start over. Waiting files are removed.
+- First device: "Set up with Face ID". This creates one passkey (needs iOS 18 / macOS 15 or a current Chrome).
+- Other devices: open the site and continue with the same passkey, or use a one-time code from "Add a device".
+- iPhone/iPad: add to the Home Screen first, then open it from there.
+- Lost the passkey and every device: `DELETE FROM passkeys; DELETE FROM devices;` in the D1 console, then set up again.
 
 ## What Cloudflare can see
 File contents, names and types are encrypted. Device names, file sizes and transfer times are not.

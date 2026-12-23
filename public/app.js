@@ -49,27 +49,82 @@ async function pair(input) {
   await join({ id: r.deviceId, token: r.token, key: new Uint8Array(await open_(k.wrap, unb64(r.wrapped), "pair")) });
 }
 $("pairForm").onsubmit = (e) => { e.preventDefault(); guard(pair)($("code").value); };
-$("setupForm").onsubmit = (e) => {
-  e.preventDefault();
-  guard(async () => {
-    const d = { code: $("setup").value, name: deviceName() };
-    let r;
-    try { r = await call("POST", "setup", d); }
-    catch (err) {
-      if (err.status !== 409) throw err;
-      if (!confirm("Devices are already paired. To add this one, use a pairing code instead.\n\nStart over? This removes every device and all waiting files.")) return;
-      r = await call("POST", "setup", { ...d, reset: true });
-    }
-    r = await r.json();
-    await join({ id: r.deviceId, token: r.token, key: crypto.getRandomValues(new Uint8Array(32)) });
-  })();
+const b64url = (b) => b64(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const PRF = { prf: { eval: { first: enc.encode("parcel-unlock-v1") } } };
+const bio = /iPhone/.test(navigator.userAgent) ? "Face ID" : ios ? "Face ID or Touch ID" : "Touch ID or passkey";
+let claimed = false, pending = null;
+async function ask(kind, options) {
+  if (!window.PublicKeyCredential) throw new Error("This browser doesn't support passkeys. Update it, or use a one-time code.");
+  const { challenge } = await (await call("POST", "challenge")).json();
+  const publicKey = { challenge: Uint8Array.from(challenge.match(/../g), (x) => parseInt(x, 16)), extensions: PRF, ...options };
+  try { return await navigator.credentials[kind]({ publicKey }); }
+  catch (e) { throw e.name === "NotAllowedError" ? new Error("That was cancelled or timed out. Tap the button to try again.") : e; }
+}
+// The passkey itself yields a secret that never reaches the server; it unlocks the file key.
+const unlockKey = (cred) => {
+  const r = cred.getClientExtensionResults().prf?.results?.first;
+  return r && crypto.subtle.importKey("raw", r, "HKDF", false, ["deriveKey"]).then((k) => crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("parcel"), info: enc.encode("wrap") }, k, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]));
 };
-$("add").onclick = guard(async () => {
+const getPasskey = (allowCredentials = []) => ask("get", { rpId: location.hostname, userVerification: "required", allowCredentials });
+const OLD = "This browser can't unlock files with a passkey. Update it (iOS 18 or macOS 15 and later work)";
+
+async function finishSetup(cred, wrap, name) {
+  const raw = crypto.getRandomValues(new Uint8Array(32)), r = cred.response;
+  const d = await (await call("POST", "register", {
+    id: cred.id, spki: b64url(r.getPublicKey()), clientData: b64url(r.clientDataJSON), authData: b64url(r.getAuthenticatorData()),
+    wrapped: b64(await seal(wrap, raw, "passkey")), name,
+  })).json();
+  pending = null;
+  await join({ id: d.deviceId, token: d.token, key: raw });
+}
+$("passkey").onclick = guard(async () => {
+  const name = deviceName();
+  $("passkey").disabled = true;
+  try {
+    if (claimed) {
+      const c = await getPasskey(), wrap = await unlockKey(c), r = c.response;
+      if (!wrap) throw new Error(`${OLD}, or use a one-time code.`);
+      const d = await (await call("POST", "login", { id: c.id, clientData: b64url(r.clientDataJSON), authData: b64url(r.authenticatorData), signature: b64url(r.signature), name })).json();
+      return await join({ id: d.deviceId, token: d.token, key: new Uint8Array(await open_(wrap, unb64(d.wrapped), "passkey")) });
+    }
+    if (!pending) {
+      const c = await ask("create", {
+        rp: { id: location.hostname, name: "Parcel" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "My devices", displayName: "My devices" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { residentKey: "required", userVerification: "required" },
+      });
+      if (c.getClientExtensionResults().prf?.enabled === false) throw new Error(`${OLD}.`);
+      const wrap = await unlockKey(c);
+      if (wrap) return await finishSetup(c, wrap, name);
+      // Some browsers only release the secret on a sign-in, which needs its own tap.
+      pending = c;
+      $("passkey").textContent = "Confirm to finish";
+      return say("Passkey saved. Tap once more to finish.");
+    }
+    const wrap = await unlockKey(await getPasskey([{ type: "public-key", id: pending.rawId }]));
+    if (!wrap) throw new Error(`${OLD}.`);
+    await finishSetup(pending, wrap, name);
+  } catch (e) {
+    if (e.status) { pending = null; claimed = (await (await call("GET", "status")).json()).claimed; labelWelcome(); }
+    throw e;
+  } finally { $("passkey").disabled = false; }
+});
+function labelWelcome() {
+  $("welcomeTitle").textContent = claimed ? "Connect this device" : "Set up Parcel";
+  $("welcomeText").textContent = claimed
+    ? "Use the passkey you made for Parcel. If it's on your phone, choose the phone option and scan the code your browser shows."
+    : "Create one passkey and use it to connect all your devices. iCloud Keychain shares it with devices on the same Apple Account.";
+  $("passkey").textContent = claimed ? `Continue with ${bio}` : `Set up with ${bio}`;
+  show("other", claimed);
+}
+const drawQr = (id, text) => { const q = qrcode(0, "M"); q.addData(text); q.make(); $(id).innerHTML = q.createSvgTag({ cellSize: 4, margin: 16, scalable: true }); };
+$("add").onclick = () => { drawQr("siteQr", location.origin); $("siteUrl").textContent = location.host; show("adding", $("adding").hidden); show("pairing", false); };
+$("useCode").onclick = guard(async () => {
   const code = newCode(), k = await codeKeys(code);
   await call("POST", "pair", { lookup: k.lookup, wrapped: b64(await seal(k.wrap, me.key, "pair")) });
-  const q = qrcode(0, "M");
-  q.addData(`${location.origin}/#pair=${code}`); q.make();
-  $("qr").innerHTML = q.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+  drawQr("qr", `${location.origin}/#pair=${code}`);
   $("pairCode").textContent = code.match(/.{4}/g).join("-");
   show("pairing");
 });
@@ -223,7 +278,7 @@ async function refresh() {
   $("devices").replaceChildren(...state.devices.map((d) => {
     const mine = d.id === me.id, b = el("button", { textContent: "Remove", ariaLabel: `Remove ${d.name}` });
     b.onclick = guard(async () => {
-      if (!confirm(mine ? "Remove this device? You'll need a pairing code to add it again." : `Remove ${d.name}?`)) return;
+      if (!confirm(mine ? "Remove this device? You can add it again with your passkey." : `Remove ${d.name}?`)) return;
       await call("DELETE", `devices/${d.id}`);
       if (mine) { await clearIdentity(); me = null; await start(); } else await refresh();
     });
@@ -236,11 +291,12 @@ async function start() {
   me = await loadIdentity();
   const hash = new URLSearchParams(location.hash.slice(1));
   const needInstall = ios && !standalone && !me;
-  show("home", !!me); show("install", needInstall); show("welcome", !me && !needInstall); show("pairing", false);
+  show("home", !!me); show("install", needInstall); show("welcome", !me && !needInstall); show("adding", false);
   if (!me) {
     $("name").value ||= /iPhone/.test(navigator.userAgent) ? "iPhone" : ios ? "iPad" : /Mac/.test(navigator.platform) ? "Mac" : "My device";
-    if (hash.get("pair")) $("code").value = hash.get("pair").match(/.{1,4}/g).join("-");
-    if (!(await (await call("GET", "status")).json()).ready) say("Almost there: add a SETUP_CODE secret of at least 12 characters in Cloudflare, then reload.", true);
+    claimed = (await (await call("GET", "status")).json()).claimed;
+    labelWelcome();
+    if (hash.get("pair")) { $("code").value = hash.get("pair").match(/.{1,4}/g).join("-"); $("other").open = true; }
     return;
   }
   key = await aes(me.key);
