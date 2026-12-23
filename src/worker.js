@@ -5,6 +5,8 @@ const DAY = 86400e3;
 const CHUNK = 8 * 1024 * 1024;
 const MAX_FILE = 100 * 1024 * 1024;
 const MAX_STORED = 5 * 1024 ** 3; // stay well inside R2's free allowance
+// Hard monthly stops at 80% of R2's free allowance (1M writes, 10M reads), so usage can't turn into a bill.
+const MAX_WRITES = 800e3, MAX_READS = 8e6;
 const ID = /^[0-9a-f]{32}$/;
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
@@ -23,6 +25,8 @@ const init = (db) => (ready ??= db.batch([
   `CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS attempts (ip TEXT, at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, spki TEXT NOT NULL, wrapped TEXT NOT NULL, created INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS receipts (transfer TEXT, device TEXT, at INTEGER, PRIMARY KEY (transfer, device))`,
+  `CREATE TABLE IF NOT EXISTS counters (month TEXT, kind TEXT, n INTEGER, PRIMARY KEY (month, kind))`,
   `CREATE TABLE IF NOT EXISTS challenges (c TEXT PRIMARY KEY, expires INTEGER)`,
 ].map((s) => db.prepare(s))).catch((e) => { ready = null; throw e; }));
 
@@ -40,6 +44,12 @@ async function addDevice(db, name) {
   const id = rand(8), token = rand(32), now = Date.now();
   await db.prepare("INSERT INTO devices (id,name,token,created,seen) VALUES (?,?,?,?,?)").bind(id, name, await sha(token), now, now).run();
   return { deviceId: id, token };
+}
+
+async function count(db, kind, max) {
+  const n = await db.prepare("INSERT INTO counters VALUES (?,?,1) ON CONFLICT DO UPDATE SET n=n+1 RETURNING n")
+    .bind(new Date().toISOString().slice(0, 7), kind).first("n");
+  need(n <= max, "This month's free allowance is used up. Parcel is paused until next month so you aren't charged.", 429);
 }
 
 const keys = (t) => Array.from({ length: t.chunks }, (_, n) => `${t.id}/${n}`);
@@ -116,15 +126,17 @@ async function api(req, env, ctx) {
   if (now - me.seen > 6e4) await db.prepare("UPDATE devices SET seen=? WHERE id=?").bind(now, me.id).run();
 
   if (route === "GET me") {
-    const [d, t] = await db.batch([
+    const [d, t, r, u] = await db.batch([
       db.prepare("SELECT id,name,seen,push IS NOT NULL AS push FROM devices ORDER BY created"),
       db.prepare(`SELECT id,sender,targets,meta,size,chunks,status,created,expires FROM transfers
         WHERE status!='uploading' AND (sender=?1 OR EXISTS (SELECT 1 FROM json_each(targets) WHERE value=?1))
         ORDER BY created DESC LIMIT 50`).bind(me.id),
+      db.prepare("SELECT transfer,device FROM receipts"),
+      db.prepare("SELECT COALESCE(SUM(size),0) n FROM transfers WHERE status!='expired'"),
     ]);
     return json({
-      id: me.id, devices: d.results, vapid: (await vapidKeys(db)).publicKey,
-      transfers: t.results.map((x) => ({ ...x, targets: JSON.parse(x.targets), status: x.expires <= now ? "expired" : x.status })),
+      id: me.id, devices: d.results, vapid: (await vapidKeys(db)).publicKey, used: u.results[0].n, limit: MAX_STORED,
+      transfers: t.results.map((x) => ({ ...x, targets: JSON.parse(x.targets), got: r.results.filter((y) => y.transfer === x.id).map((y) => y.device), status: x.expires <= now ? "expired" : x.status })),
     });
   }
 
@@ -143,6 +155,13 @@ async function api(req, env, ctx) {
     need(validEndpoint(sub?.endpoint) && str(sub?.keys?.p256dh, 200) && str(sub?.keys?.auth, 100), "Unsupported push service");
     await db.prepare("UPDATE devices SET push=? WHERE id=?")
       .bind(JSON.stringify({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } }), me.id).run();
+    return json({ ok: true });
+  }
+
+  if (route === "PATCH devices") {
+    const { name } = await body();
+    need(str(name, 40), "Give this device a name.");
+    await db.prepare("UPDATE devices SET name=? WHERE id=?").bind(name, b || "").run();
     return json({ ok: true });
   }
 
@@ -176,7 +195,7 @@ async function api(req, env, ctx) {
 
     if (req.method === "DELETE" && !c) {
       await env.FILES.delete(keys(t));
-      await db.prepare("DELETE FROM transfers WHERE id=?").bind(b).run();
+      await db.batch([db.prepare("DELETE FROM transfers WHERE id=?").bind(b), db.prepare("DELETE FROM receipts WHERE transfer=?").bind(b)]);
       return json({ ok: true });
     }
     need(t.expires > now && t.status !== "expired", "This file has expired.", 410);
@@ -185,11 +204,13 @@ async function api(req, env, ctx) {
       need(t.sender === me.id && t.status === "uploading", "Not allowed", 403);
       const plain = n < t.chunks - 1 ? CHUNK : t.size - n * CHUNK;
       need(Number(req.headers.get("content-length")) === plain + 28, "Wrong chunk size"); // 12-byte IV + 16-byte tag
+      await count(db, "write", MAX_WRITES);
       await env.FILES.put(`${b}/${n}`, req.body);
       return json({ ok: true });
     }
     if (req.method === "POST" && c === "complete") {
       need(t.sender === me.id && t.status === "uploading", "Not allowed", 403);
+      await count(db, "write", MAX_WRITES);
       need((await env.FILES.list({ prefix: `${b}/` })).objects.length === t.chunks, "Upload is incomplete", 409);
       await db.prepare("UPDATE transfers SET status='ready', expires=? WHERE id=?").bind(now + DAY, b).run();
       const vapid = await vapidKeys(db);
@@ -205,8 +226,14 @@ async function api(req, env, ctx) {
       }));
       return json({ notified: sent.filter(Boolean).length, targets: targets.length });
     }
+    if (req.method === "POST" && c === "got") {
+      need(targets.includes(me.id), "Not allowed", 403);
+      await db.prepare("INSERT OR IGNORE INTO receipts VALUES (?,?,?)").bind(b, me.id, now).run();
+      return json({ ok: true });
+    }
     if (req.method === "GET" && chunkOk) {
       need(t.status === "ready", "Not ready", 409);
+      await count(db, "read", MAX_READS);
       const o = await env.FILES.get(`${b}/${n}`);
       need(o, "This file has expired.", 410);
       return new Response(o.body, { headers: { "Content-Type": "application/octet-stream", "Content-Length": String(o.size), "Cache-Control": "no-store" } });
@@ -225,6 +252,7 @@ async function cleanup(env) {
   }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM transfers WHERE status='expired' AND created<?").bind(now - 7 * DAY),
+    env.DB.prepare("DELETE FROM receipts WHERE transfer NOT IN (SELECT id FROM transfers)"),
     env.DB.prepare("DELETE FROM pairs WHERE expires<?").bind(now),
   ]);
 }

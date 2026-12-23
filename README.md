@@ -16,5 +16,8 @@ The database and bucket named in `wrangler.jsonc` must exist in your Cloudflare 
 - iPhone/iPad: add to the Home Screen first, then open it from there.
 - Lost the passkey and every device: `DELETE FROM passkeys; DELETE FROM devices;` in the D1 console, then set up again.
 
+## Staying free
+Parcel refuses uploads above 5 GB waiting, and pauses at 80% of R2's monthly free operations (counted in D1).
+
 ## What Cloudflare can see
 File contents, names and types are encrypted. Device names, file sizes and transfer times are not.
