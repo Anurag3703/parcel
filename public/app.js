@@ -198,7 +198,7 @@ let places = new Map();
 function arrange() {
   const s = $("stage"), W = s.clientWidth, H = s.clientHeight, list = [...document.querySelectorAll(".device")];
   if (!W) return;
-  const z = W >= 900 ? 1.5 : 1, hub = { x: W / 2, y: H - (z > 1 ? 251 : 221) }, n = list.length, rx = Math.min(W / 2 - 66, 460), ry = hub.y - (z > 1 ? 150 : 142);
+  const z = W >= 900 ? 1.5 : 1, hub = { x: W / 2, y: $("deck").offsetTop + $("box").parentElement.offsetTop + (z > 1 ? 104 : 76) }, n = list.length, rx = Math.min(W / 2 - 66, 460), ry = hub.y - (z > 1 ? 150 : 142);
   const spread = n < 2 ? 0 : Math.min(138, 43 * n);
   places = new Map();
   $("routes").replaceChildren(...list.map((d, i) => {
@@ -216,7 +216,8 @@ function arrange() {
     return p;
   }));
 }
-new ResizeObserver(arrange).observe($("stage"));
+const sized = new ResizeObserver(arrange);
+sized.observe($("stage")); sized.observe($("deck"));
 
 // A parcel's place on the path is the real progress; it only eases between updates.
 function fly(ids, { back = false } = {}) {
@@ -396,15 +397,80 @@ async function fetchBlobParts(t, onChunk) {
   if (!t.got.includes(me.id) && t.targets.includes(me.id)) { t.got.push(me.id); call("POST", `transfers/${t.id}/got`).catch(() => {}); }
   return parts;
 }
-async function download(t, meta, btn) {
-  btn.disabled = true;
+// One tap: fetch, decrypt and show the file here. Saving is a separate choice.
+async function openFile(t, meta, btn) {
+  const row = btn.closest("li");
+  if (row.dataset.busy) return;
+  row.dataset.busy = "1"; btn.classList.add("loading"); btn.textContent = "Opening";
   try {
-    const parts = await fetchBlobParts(t, (n) => { btn.textContent = `${Math.round(100 * n / t.chunks)}%`; });
-    const file = new File(parts, meta.name, { type: meta.type || "application/octet-stream" });
-    // iOS only opens the share sheet straight after a tap, so it needs a second one.
-    if (ios) { saved.clear(); saved.set(t.id, file); } else saveToDisk(file);
-  } finally { btn.disabled = false; await renderFiles(); }
+    if (!saved.has(t.id)) {
+      const parts = await fetchBlobParts(t, (n) => btn.style.setProperty("--p", (n + 0.4) / t.chunks));
+      saved.clear(); // keep only the latest file in memory
+      saved.set(t.id, new File(parts, meta.name, { type: meta.type || "application/octet-stream" }));
+    }
+    btn.style.setProperty("--p", 1);
+    await view(saved.get(t.id));
+  } finally {
+    btn.classList.remove("loading"); btn.style.removeProperty("--p"); btn.textContent = "Open";
+    delete row.dataset.busy;
+    renderFiles();
+  }
 }
+let closeView = () => {};
+const TEXTY = /\.(txt|md|csv|tsv|json|log|xml|ya?ml|html?|css|js|ts|py|sh|sql|ini|srt|ics|vcf)$/i;
+async function view(file) {
+  const box = $("viewBody"), dialog = $("viewer"), stops = [];
+  closeView();
+  let shut = false;
+  closeView = () => { shut = true; stops.forEach((f) => f()); box.replaceChildren(); closeView = () => {}; };
+  const url = () => { const u = URL.createObjectURL(file); stops.push(() => URL.revokeObjectURL(u)); return u; };
+  $("viewName").textContent = file.name; $("viewSize").textContent = size(file.size);
+  $("viewSave").onclick = guard(() => save(file));
+  if (!dialog.open) dialog.showModal();
+  box.scrollTop = 0;
+  const nothing = (why) => box.replaceChildren(el("div", { className: "plain" }, el("b", {}, why), el("p", {}, "Save it to open it in another app.")));
+  try {
+    if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) await viewPdf(file, box, stops, () => shut);
+    else if (file.type.startsWith("image/")) { const i = el("img", { alt: file.name, src: url() }); i.onerror = () => nothing("This image type can't be shown here."); box.replaceChildren(i); }
+    else if (file.type.startsWith("video/")) { const v = el("video", { controls: true, playsInline: true, src: url() }); v.onerror = () => nothing("This video type can't be played here."); box.replaceChildren(v); }
+    else if (file.type.startsWith("audio/")) box.replaceChildren(el("audio", { controls: true, src: url() }));
+    else if (file.type.startsWith("text/") || TEXTY.test(file.name)) box.replaceChildren(el("pre", {}, await file.slice(0, 5e5).text()));
+    else nothing("This file type has no preview.");
+  } catch (e) { console.error(e); if (!shut) nothing(e.name === "PasswordException" ? "This PDF has a password." : "This file can't be shown here."); }
+}
+// Pages are drawn as they scroll into view and dropped again after, to stay light on phones.
+async function viewPdf(file, box, stops, shut) {
+  box.replaceChildren(el("p", { className: "plain" }, "Opening"));
+  const lib = await import("/vendor/pdf.js");
+  lib.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.js";
+  const task = lib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false, useSystemFonts: true });
+  stops.push(() => task.destroy());
+  const doc = await task.promise, first = (await doc.getPage(1)).getViewport({ scale: 1 });
+  if (shut()) return;
+  const seen = new IntersectionObserver((list) => list.forEach((x) => draw(x.target, x.isIntersecting)), { root: box, rootMargin: "120% 0px" });
+  stops.push(() => seen.disconnect());
+  async function draw(c, on) {
+    if (!on) { c.width = c.height = 0; delete c.dataset.drawn; return; }
+    if (c.dataset.drawn) return;
+    c.dataset.drawn = "1";
+    const page = await doc.getPage(+c.dataset.page), one = page.getViewport({ scale: 1 });
+    if (shut() || !c.dataset.drawn) return;
+    c.style.aspectRatio = `${one.width} / ${one.height}`;
+    const v = page.getViewport({ scale: Math.min(2400, c.clientWidth * Math.min(3, devicePixelRatio * 1.3)) / one.width });
+    c.width = v.width; c.height = v.height;
+    await page.render({ canvas: c, canvasContext: c.getContext("2d"), viewport: v }).promise.catch(() => {});
+  }
+  box.replaceChildren(...Array.from({ length: doc.numPages }, (_, n) => {
+    const c = el("canvas", { role: "img", ariaLabel: `Page ${n + 1} of ${doc.numPages}` });
+    c.dataset.page = n + 1; c.width = c.height = 0; c.style.aspectRatio = `${first.width} / ${first.height}`;
+    return c;
+  }));
+  $("viewSize").textContent = `${size(file.size)}, ${doc.numPages} ${doc.numPages === 1 ? "page" : "pages"}`;
+  box.querySelectorAll("canvas").forEach((c) => seen.observe(c));
+}
+$("viewClose").onclick = () => $("viewer").close();
+$("viewer").addEventListener("close", () => closeView());
+
 const texts = new Map();
 async function noteText(t, kind) {
   if (!texts.has(t.id)) {
@@ -424,40 +490,123 @@ const postmark = (t, live) => {
   const left = live ? Math.max(0, (t.expires - Date.now()) / 864e5) : 0, h = Math.ceil(left * 24);
   return `<svg class="mark" viewBox="0 0 58 58" role="img" aria-label="${live ? `${h} hours left` : "Expired"}"><circle cx="29" cy="29" r="25"/>${live ? `<circle class="left" cx="29" cy="29" r="25" pathLength="100" stroke-dasharray="${Math.max(1, left * 100)} 100" transform="rotate(-90 29 29)"/><text x="29" y="34.500">${h}h</text>` : '<text x="29" y="34.500">–</text>'}</svg>`;
 };
-let renderNo = 0;
+const rowsById = new Map();
+let renderNo = 0, firstRender = true;
+const move = (node, frames, options) => still.matches || !node.animate ? Promise.resolve() : node.animate(frames, options).finished.catch(() => {});
+const SPRING = "cubic-bezier(.3,1.5,.5,1)";
+
+// New row: it opens up, the postmark stamps down, and a strip of light passes over it.
+function arrive(li, delay) {
+  const h = li.offsetHeight;
+  move(li, [{ height: 0, paddingBlock: 0, opacity: 0, overflow: "hidden" }, { height: `${h}px`, opacity: 1, overflow: "hidden" }], { duration: 320, delay, fill: "backwards", easing: "ease-out" });
+  const mark = li.querySelector(".mark");
+  if (mark) move(mark, [{ transform: "rotate(18deg) scale(2.6)", opacity: 0 }, { transform: "rotate(-9deg) scale(.86)", opacity: 1, offset: 0.7 }, { transform: "rotate(-9deg) scale(1)" }], { duration: 420, delay: delay + 260, fill: "backwards", easing: "ease-in" });
+  li.classList.add("fresh");
+  setTimeout(() => li.classList.remove("fresh"), 2600 + delay);
+}
+// Deleted row: red tape seals it, it folds flat, and the rest close up.
+async function leave(li) {
+  li.dataset.busy = "1"; li.inert = true;
+  const h = li.offsetHeight;
+  li.classList.add("sealed");
+  await move(li, [{ transform: "none" }, { transform: "scale(.98)" }], { duration: 260, easing: "ease-out" });
+  await move(li, [{ transform: "perspective(700px) rotateX(0)", opacity: 1 }, { transform: "perspective(700px) rotateX(-82deg)", opacity: 0 }], { duration: 240, easing: "ease-in", fill: "forwards" });
+  await move(li, [{ height: `${h}px`, opacity: 0 }, { height: 0, paddingBlock: 0, opacity: 0 }], { duration: 200, easing: "ease-out", fill: "forwards" });
+  li.remove();
+}
+// Delete asks in place: the first tap turns the button red, the second one deletes.
+function deleteButton(t, meta) {
+  const b = el("button", { className: "bin", ariaLabel: `Delete ${meta.name}`, innerHTML: '<svg viewBox="0 0 24 24" aria-hidden="true"><path class="lidpart" d="M4 7h16M9.500 7V4.500h5V7"/><path d="M6 7l1 13h10l1-13M10 11v5.500M14 11v5.500"/></svg><span></span>' });
+  let timer;
+  const calm = () => { clearTimeout(timer); b.classList.remove("sure"); b.lastChild.textContent = ""; b.ariaLabel = `Delete ${meta.name}`; };
+  b.onclick = guard(async () => {
+    if (!b.classList.contains("sure")) {
+      b.classList.add("sure"); b.lastChild.textContent = "Delete for everyone?"; b.ariaLabel = `Delete ${meta.name} for everyone? Tap again to confirm`;
+      timer = setTimeout(calm, 4000);
+      return;
+    }
+    clearTimeout(timer);
+    const li = b.closest("li");
+    b.disabled = true;
+    try { await call("DELETE", `transfers/${t.id}`); } catch (e) { b.disabled = false; calm(); throw e; }
+    state.transfers = state.transfers.filter((x) => x.id !== t.id);
+    rowsById.delete(t.id); saved.delete(t.id); texts.delete(t.id);
+    await leave(li);
+    await refresh();
+  });
+  b.onblur = calm;
+  return b;
+}
+async function buildRow(t, meta, note, info) {
+  const { live, forMe, isNote, who, status } = info, actions = el("div", { className: "actions" });
+  const add = (label, cls, fn) => { const b = el("button", { textContent: label, className: cls, ariaLabel: `${label} ${meta.name}` }); b.onclick = guard(() => fn(b)); actions.append(b); return b; };
+  if (note) {
+    const url = /^https?:\/\/\S+$/i.test(note.text) && safeLink(note.text);
+    const done = (b, label) => { b.textContent = "Copied"; b.classList.add("done"); setTimeout(() => { b.textContent = label; b.classList.remove("done"); }, 1600); };
+    if (url) add("Open link", "primary", () => { window.open(url, "_blank", "noopener"); });
+    add("Copy", url ? "" : "primary", async (b) => { await copyRich(note); done(b, "Copy"); });
+    if (note.subject) add("Copy subject", "", async (b) => { await navigator.clipboard.writeText(note.subject); done(b, "Copy subject"); });
+    if (note.subject && note.text.length < 1500) add("Open in email", "", () => { location.href = `mailto:?subject=${encodeURIComponent(note.subject)}&body=${encodeURIComponent(note.text.replace(/\r?\n/g, "\r\n"))}`; });
+  } else if (live && !isNote && (forMe || t.sender === me.id)) add("Open", `open-file ${forMe ? "primary" : ""} ${forMe && !t.got.includes(me.id) ? "unopened" : ""}`, (b) => openFile(t, meta, b));
+  actions.append(deleteButton(t, meta));
+  const li = el("li", { className: `${live ? "" : "past"} ${note ? "note" : ""}`, innerHTML: postmark(t, live) });
+  li.append(el("div", { className: "info" }, ...(note ? [note.subject ? el("b", {}, note.subject) : "", Object.assign(clean(note.html), { className: "text" })] : [el("b", {}, meta.name)]), el("small", {}, who), el("small", {}, status)), actions);
+  return li;
+}
 async function renderFiles() {
   const turn = ++renderNo;
   const rows = await Promise.all(state.transfers.map(async (t) => {
     const meta = await openMeta(key, t.id, t.meta).catch(() => ({ name: "Can't be opened on this device" }));
     const live = t.expires > Date.now() && t.status === "ready", mine = t.sender === me.id, forMe = t.targets.includes(me.id);
     const got = t.targets.filter((x) => t.got.includes(x));
-    const who = mine ? `To ${nameList(t.targets)}` : `From ${nameList([t.sender])}`;
     const isNote = meta.kind === "text" || meta.kind === "rich", note = isNote && live ? await noteText(t, meta.kind).catch(() => null) : null;
-    const status = !live ? "Expired" : mine ? got.length ? `Opened on ${nameList(got)}` : "Not opened yet" : isNote ? "Text" : size(t.size);
-    const actions = el("div", { className: "actions" });
-    const add = (label, cls, fn) => { const b = el("button", { textContent: label, className: cls, ariaLabel: `${label} ${meta.name}` }); b.onclick = guard(() => fn(b)); actions.append(b); };
-    if (note) {
-      const url = /^https?:\/\/\S+$/i.test(note.text) && safeLink(note.text);
-      if (url) add("Open link", "primary", () => { window.open(url, "_blank", "noopener"); });
-      add("Copy", url ? "" : "primary", async () => { await copyRich(note); say(note.subject ? "Copied the text. The subject has its own button." : "Copied."); });
-      if (note.subject) add("Copy subject", "", async () => { await navigator.clipboard.writeText(note.subject); say("Copied the subject."); });
-      if (note.subject && note.text.length < 1500) add("Open in email", "", () => { location.href = `mailto:?subject=${encodeURIComponent(note.subject)}&body=${encodeURIComponent(note.text.replace(/\r?\n/g, "\r\n"))}`; });
-    } else if (live && forMe && !isNote) {
-      const f = saved.get(t.id);
-      add(f ? "Save" : "Download", "primary", (b) => f ? save(f) : download(t, meta, b));
-    }
-    add("Delete", "quiet", async () => { if (confirm(`Delete "${meta.name}" for every device?`)) { await call("DELETE", `transfers/${t.id}`); await refresh(); } });
-    const li = el("li", { className: `${t.id === highlight ? "hit" : ""} ${live ? "" : "past"} ${note ? "note" : ""}`, innerHTML: postmark(t, live) });
-    li.append(el("div", { className: "info" }, ...(note ? [note.subject ? el("b", {}, note.subject) : "", Object.assign(clean(note.html), { className: "text" })] : [el("b", {}, meta.name)]), el("small", {}, who), el("small", {}, status)), actions);
-    return li;
+    const info = { live, forMe, isNote, who: mine ? `To ${nameList(t.targets)}` : `From ${nameList([t.sender])}`,
+      status: !live ? "Expired" : mine ? got.length ? `Opened on ${nameList(got)}` : "Not opened yet" : isNote ? "Text" : size(t.size) };
+    const sign = JSON.stringify([info, !!note, t.got.includes(me.id), live && Math.ceil((t.expires - Date.now()) / 36e5)]);
+    const old = rowsById.get(t.id);
+    if (old && (old.sign === sign || old.li.dataset.busy || old.li.querySelector(".sure"))) return { t, li: old.li, meta, info };
+    return { t, li: await buildRow(t, meta, note, info), sign, isNew: !old, meta, info };
   }));
   if (turn !== renderNo) return; // a newer render already started
-  $("files").replaceChildren(...(rows.length ? rows : [el("li", { className: "dim" }, "Nothing here yet. Send a file, a note or a link and it stays here for 24 hours.")]));
-  if (highlight) { document.querySelector(".hit")?.scrollIntoView({ block: "center" }); setTimeout(() => { highlight = ""; }, 5000); }
+  const list = $("files"), ids = new Set(rows.map((r) => r.t.id));
+  for (const [id, r] of rowsById) if (!ids.has(id)) { rowsById.delete(id); if (!r.li.inert) leave(r.li); }
+  list.querySelector(".empty")?.remove();
+  rows.forEach((r, n) => {
+    if (r.sign) { const old = rowsById.get(r.t.id)?.li; if (old?.isConnected) old.replaceWith(r.li); rowsById.set(r.t.id, { li: r.li, sign: r.sign }); }
+    const before = n ? rows[n - 1].li.nextSibling : list.firstChild;
+    if (r.li !== before && !(r.li.isConnected && !r.isNew)) list.insertBefore(r.li, before);
+    r.li.classList.toggle("hit", r.t.id === highlight);
+  });
+  if (!firstRender) rows.filter((r) => r.isNew).forEach((r, n) => arrive(r.li, n * 90));
+  firstRender = false;
+  if (!rows.length && !list.children.length) list.append(el("li", { className: "dim empty" }, "Nothing here yet. Send a file, some text or a link and it stays here for 24 hours."));
+  if (highlight) { // came from a notification: go straight to it
+    const r = rows.find((x) => x.t.id === highlight);
+    highlight = "";
+    if (r) { r.li.scrollIntoView({ block: "center" }); r.li.querySelector(".open-file")?.click(); }
+  }
+}
+// "Everyone" plus one button per device, so sending to just one takes a single tap.
+function drawPicks() {
+  const all = state.devices.filter((d) => d.id !== me.id), on = all.filter((d) => !unchecked.has(d.id));
+  show("picks", all.length > 1);
+  const pick = (label, ids, active) => {
+    const b = el("button", { type: "button", textContent: label, ariaPressed: String(active) });
+    b.onclick = () => {
+      unchecked.clear(); all.forEach((d) => { if (!ids.includes(d.id)) unchecked.add(d.id); });
+      document.querySelectorAll("#targets input").forEach((i) => { i.checked = ids.includes(i.value); });
+      arrange(); describeTargets();
+    };
+    return b;
+  };
+  const focus = [...$("picks").children].indexOf(document.activeElement);
+  $("picks").replaceChildren(pick("Everyone", all.map((d) => d.id), on.length === all.length), ...all.map((d) => pick(`Only ${d.name}`, [d.id], on.length === 1 && on[0] === d)));
+  $("picks").children[focus]?.focus();
 }
 function describeTargets() {
   if (busy) return;
   const on = chosen();
+  drawPicks();
   $("hubTitle").textContent = "Choose files";
   $("noteTo").textContent = on.length ? `To ${nameList(on)}` : "";
   $("dropTo").textContent = on.length ? `Going to ${nameList(on)}` : state.devices.length > 1 ? "Tap a device first" : "Open Devices to add another one";

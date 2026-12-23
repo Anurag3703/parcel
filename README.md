@@ -21,3 +21,5 @@ Parcel refuses uploads above 5 GB waiting, and pauses at 80% of R2's monthly fre
 
 ## What Cloudflare can see
 File contents, names and types are encrypted. Device names, file sizes and transfer times are not.
+
+PDFs are shown with [PDF.js](https://mozilla.github.io/pdf.js/) (Apache 2.0), kept in `public/vendor`.

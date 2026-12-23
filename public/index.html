@@ -45,7 +45,8 @@
     <header><h1>Parcel</h1><button id="openDevices">Devices</button></header>
     <svg id="routes" aria-hidden="true"></svg>
     <fieldset><legend class="sr">Send to</legend><div id="targets"></div></fieldset>
-    <input id="file" type="file" multiple class="sr">
+    <div id="deck">
+      <input id="file" type="file" multiple class="sr">
     <label id="hub" for="file">
       <svg id="box" viewBox="0 0 160 132" aria-hidden="true">
         <g class="flaps"><path class="flap l" d="M14 44 80 44 58 14-8 14z"/><path class="flap r" d="M146 44 80 44 102 14 168 14z"/></g>
@@ -54,7 +55,9 @@
       </svg>
       <b id="hubTitle">Choose files</b><span id="dropTo"></span>
     </label>
-    <button id="write">Send text instead</button>
+      <div id="picks" role="group" aria-label="Who gets it" hidden></div>
+      <button id="write">Send text instead</button>
+    </div>
     <div id="flights" aria-hidden="true"></div>
   </div>
   <div id="edge" aria-hidden="true"></div>
@@ -79,6 +82,10 @@
   <div id="siteQr"></div>
   <p>Scan this with the other device's camera, or open <b id="siteUrl"></b>. Continue with your passkey there, or tap <b>Ask to join</b> and approve it here.</p>
   <label class="check"><input type="checkbox" id="asking"> Let new devices ask to join</label>
+</dialog>
+<dialog id="viewer" aria-labelledby="viewName">
+  <div class="bar"><button id="viewClose">Close</button><div><b id="viewName"></b><small id="viewSize"></small></div><button class="primary" id="viewSave">Save</button></div>
+  <div id="viewBody" tabindex="0"></div>
 </dialog>
 <dialog id="askDialog" aria-labelledby="askTitle">
   <h2 id="askTitle"></h2>
