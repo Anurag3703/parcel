@@ -41,6 +41,11 @@ async function join(identity) {
   navigator.storage?.persist?.();
   history.replaceState(null, "", "/");
   say(""); await start();
+  const mine = state?.devices.find((d) => d.id === me?.id), twins = mine ? state.devices.filter((d) => d.id !== me.id && d.name === mine.name) : [];
+  if (twins.length && confirm(`"${mine.name}" is already in your devices.\n\nIs this the same ${mine.name}, connected again? OK removes the old entry. Cancel keeps both.`)) {
+    for (const d of twins) await call("DELETE", `devices/${d.id}`);
+    await refresh();
+  }
 }
 // Without the passkey: ask, show a number, and wait for a connected device to allow it.
 let request = null;
@@ -207,7 +212,7 @@ function arrange() {
     d.style.left = `${x}px`; d.style.top = `${y}px`;
     const drop = 38 * (z > 1 ? 1.2 : 1), dx = x - hub.x, dy = y + drop - hub.y, len = Math.hypot(dx, dy) || 1;
     const from = [hub.x + dx / len * 78 * z, hub.y + dy / len * 62 * z], to = [x - dx / len * 62 * z, y + drop - dy / len * 62 * z];
-    const bend = (dx < -8 ? 1 : -1) * len * 0.16;
+    const bend = Math.abs(dx) < 30 ? 0 : (dx < 0 ? 1 : -1) * len * 0.16;
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
     p.setAttribute("d", `M${from} Q${(from[0] + to[0]) / 2 - dy / len * bend * -1} ${(from[1] + to[1]) / 2 - Math.abs(bend)} ${to}`);
     const input = d.querySelector("input");
@@ -586,27 +591,19 @@ async function renderFiles() {
     if (r) { r.li.scrollIntoView({ block: "center" }); r.li.querySelector(".open-file")?.click(); }
   }
 }
-// "Everyone" plus one button per device, so sending to just one takes a single tap.
-function drawPicks() {
-  const all = state.devices.filter((d) => d.id !== me.id), on = all.filter((d) => !unchecked.has(d.id));
-  show("picks", all.length > 1);
-  const pick = (label, ids, active) => {
-    const b = el("button", { type: "button", textContent: label, ariaPressed: String(active) });
-    b.onclick = () => {
-      unchecked.clear(); all.forEach((d) => { if (!ids.includes(d.id)) unchecked.add(d.id); });
-      document.querySelectorAll("#targets input").forEach((i) => { i.checked = ids.includes(i.value); });
-      arrange(); describeTargets();
-    };
-    return b;
-  };
-  const focus = [...$("picks").children].indexOf(document.activeElement);
-  $("picks").replaceChildren(pick("Everyone", all.map((d) => d.id), on.length === all.length), ...all.map((d) => pick(`Only ${d.name}`, [d.id], on.length === 1 && on[0] === d)));
-  $("picks").children[focus]?.focus();
+// Tapping a device picks just that one; tapping it again goes back to everyone.
+function tapDevice(id) {
+  const all = state.devices.filter((d) => d.id !== me.id).map((d) => d.id), on = all.filter((x) => !unchecked.has(x));
+  const next = on.length === 1 && on[0] === id ? all : [id];
+  unchecked.clear(); all.forEach((x) => { if (!next.includes(x)) unchecked.add(x); });
+  document.querySelectorAll("#targets input").forEach((i) => { i.checked = next.includes(i.value); });
+  arrange(); describeTargets();
 }
 function describeTargets() {
   if (busy) return;
   const on = chosen();
-  drawPicks();
+  const total = state.devices.length - 1;
+  $("pickHint").textContent = total < 2 ? "" : on.length === total ? "Tap a device to send only to it" : on.length === 1 ? "Tap it again for everyone" : "";
   $("hubTitle").textContent = "Choose files";
   $("noteTo").textContent = on.length ? `To ${nameList(on)}` : "";
   $("dropTo").textContent = on.length ? `Going to ${nameList(on)}` : state.devices.length > 1 ? "Tap a device first" : "Open Devices to add another one";
@@ -618,7 +615,7 @@ async function refresh() {
   const focused = document.activeElement?.closest("#targets") && document.activeElement.value;
   $("targets").replaceChildren(...others.map((d) => {
     const i = el("input", { type: "checkbox", value: d.id, checked: !unchecked.has(d.id), className: "sr" });
-    i.onchange = () => { i.checked ? unchecked.delete(d.id) : unchecked.add(d.id); arrange(); describeTargets(); };
+    i.onchange = () => tapDevice(d.id);
     const l = el("label", { className: "device", innerHTML: art(kind(d.name)) });
     l.append(i, el("b", {}, d.name), el("small", { className: isOpen(d) ? "on" : "" }, isOpen(d) ? "Open now" : `Seen ${ago(d.seen)}`));
     return l;
