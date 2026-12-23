@@ -1,0 +1,12 @@
+import assert from "node:assert"; import crypto from "node:crypto"; import * as ece from "http_ece";
+import { newVapid, encryptPayload, vapidHeader, validEndpoint, unb64u } from "../src/push.js";
+const ua = crypto.createECDH("prime256v1"); ua.generateKeys(); const auth = crypto.randomBytes(16);
+const ct = await encryptPayload("hello ✓", ua.getPublicKey("base64url"), auth.toString("base64url"));
+assert.equal(ece.decrypt(Buffer.from(ct), { version: "aes128gcm", privateKey: ua, authSecret: auth.toString("base64url") }).toString(), "hello ✓");
+const v = await newVapid(), h = await vapidHeader("https://web.push.apple.com/x", v, "https://a.workers.dev");
+const [x, y, s] = h.match(/t=([^,]+)/)[1].split(".");
+assert.equal(JSON.parse(Buffer.from(y, "base64url")).aud, "https://web.push.apple.com");
+const pk = await globalThis.crypto.subtle.importKey("raw", unb64u(v.publicKey), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+assert(await globalThis.crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pk, unb64u(s), Buffer.from(`${x}.${y}`)));
+assert(validEndpoint("https://web.push.apple.com/x") && !validEndpoint("https://evil.com/.push.apple.com") && !validEndpoint("http://fcm.googleapis.com/x"));
+console.log("push ok");

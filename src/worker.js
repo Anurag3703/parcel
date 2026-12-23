@@ -1,0 +1,217 @@
+import { newVapid, sendPush, validEndpoint } from "./push.js";
+
+const DAY = 86400e3;
+const CHUNK = 8 * 1024 * 1024;
+const MAX_FILE = 100 * 1024 * 1024;
+const MAX_STORED = 5 * 1024 ** 3; // stay well inside R2's free allowance
+const ID = /^[0-9a-f]{32}$/;
+
+const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const need = (ok, msg, status = 400) => { if (!ok) throw new Fail(status, msg); };
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+const rand = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
+const sha = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+const str = (v, max) => typeof v === "string" && v.length > 0 && v.length <= max;
+
+let ready;
+const init = (db) => (ready ??= db.batch([
+  `CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT UNIQUE NOT NULL, push TEXT, created INTEGER, seen INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS pairs (lookup TEXT PRIMARY KEY, wrapped TEXT NOT NULL, expires INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, sender TEXT NOT NULL, targets TEXT NOT NULL, meta TEXT NOT NULL, size INTEGER, chunks INTEGER, status TEXT, created INTEGER, expires INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS attempts (ip TEXT, at INTEGER)`,
+].map((s) => db.prepare(s))).catch((e) => { ready = null; throw e; }));
+
+async function vapidKeys(db) {
+  const get = () => db.prepare("SELECT v FROM config WHERE k='vapid'").first("v");
+  let v = await get();
+  if (!v) {
+    await db.prepare("INSERT OR IGNORE INTO config VALUES ('vapid', ?)").bind(JSON.stringify(await newVapid())).run();
+    v = await get();
+  }
+  return JSON.parse(v);
+}
+
+async function addDevice(db, name) {
+  const id = rand(8), token = rand(32), now = Date.now();
+  await db.prepare("INSERT INTO devices (id,name,token,created,seen) VALUES (?,?,?,?,?)").bind(id, name, await sha(token), now, now).run();
+  return { deviceId: id, token };
+}
+
+const keys = (t) => Array.from({ length: t.chunks }, (_, n) => `${t.id}/${n}`);
+
+async function api(req, env, ctx) {
+  const db = env.DB, url = new URL(req.url), now = Date.now();
+  const [, , a, b, c] = url.pathname.split("/");
+  const route = `${req.method} ${a}`;
+  const body = async () => {
+    need(Number(req.headers.get("content-length") || 0) < 20000, "Request too large", 413);
+    const v = await req.json().catch(() => null);
+    need(v && typeof v === "object", "Bad request");
+    return v;
+  };
+  await init(db);
+
+  if (route === "GET status") return json({ ready: (env.SETUP_CODE || "").length >= 12 });
+
+  if (route === "POST setup") {
+    need((env.SETUP_CODE || "").length >= 12, "Add a SETUP_CODE secret of at least 12 characters in Cloudflare first.", 503);
+    const { code, name, reset } = await body();
+    const ip = req.headers.get("cf-connecting-ip") || "local";
+    await db.prepare("DELETE FROM attempts WHERE at < ?").bind(now - 6e5).run();
+    // Record first, then count, so parallel guesses can't slip past the limit.
+    await db.prepare("INSERT INTO attempts VALUES (?,?)").bind(ip, now).run();
+    need(await db.prepare("SELECT COUNT(*) n FROM attempts WHERE ip=?").bind(ip).first("n") <= 8, "Too many attempts. Wait 10 minutes.", 429);
+    need(str(code, 200) && await sha(code) === await sha(env.SETUP_CODE), "That setup code isn't right.", 403);
+    need(str(name, 40), "Give this device a name.");
+    if (await db.prepare("SELECT COUNT(*) n FROM devices").first("n")) {
+      need(reset === true, "Devices are already set up.", 409);
+      await db.batch([
+        db.prepare("DELETE FROM devices"), db.prepare("DELETE FROM pairs"),
+        db.prepare("UPDATE transfers SET expires=0"),
+      ]);
+    }
+    return json(await addDevice(db, name));
+  }
+
+  if (route === "POST claim") {
+    const { lookup, name } = await body();
+    need(ID.test(lookup) && str(name, 40), "Bad request");
+    const p = await db.prepare("DELETE FROM pairs WHERE lookup=? AND expires>? RETURNING wrapped").bind(lookup, now).first();
+    need(p, "That pairing code is wrong, used or expired. Make a new one.", 404);
+    return json({ ...(await addDevice(db, name)), wrapped: p.wrapped });
+  }
+
+  // Everything below needs a paired device.
+  const token = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
+  const me = token && await db.prepare("SELECT * FROM devices WHERE token=?").bind(await sha(token)).first();
+  need(me, "This device isn't paired.", 401);
+  if (now - me.seen > 6e4) await db.prepare("UPDATE devices SET seen=? WHERE id=?").bind(now, me.id).run();
+
+  if (route === "GET me") {
+    const [d, t] = await db.batch([
+      db.prepare("SELECT id,name,seen,push IS NOT NULL AS push FROM devices ORDER BY created"),
+      db.prepare(`SELECT id,sender,targets,meta,size,chunks,status,created,expires FROM transfers
+        WHERE status!='uploading' AND (sender=?1 OR EXISTS (SELECT 1 FROM json_each(targets) WHERE value=?1))
+        ORDER BY created DESC LIMIT 50`).bind(me.id),
+    ]);
+    return json({
+      id: me.id, devices: d.results, vapid: (await vapidKeys(db)).publicKey,
+      transfers: t.results.map((x) => ({ ...x, targets: JSON.parse(x.targets), status: x.expires <= now ? "expired" : x.status })),
+    });
+  }
+
+  if (route === "POST pair") {
+    const { lookup, wrapped } = await body();
+    need(ID.test(lookup) && str(wrapped, 200), "Bad request");
+    await db.batch([
+      db.prepare("DELETE FROM pairs WHERE expires<?").bind(now),
+      db.prepare("INSERT INTO pairs VALUES (?,?,?)").bind(lookup, wrapped, now + 6e5),
+    ]);
+    return json({ ok: true });
+  }
+
+  if (route === "POST push") {
+    const { sub } = await body();
+    need(validEndpoint(sub?.endpoint) && str(sub?.keys?.p256dh, 200) && str(sub?.keys?.auth, 100), "Unsupported push service");
+    await db.prepare("UPDATE devices SET push=? WHERE id=?")
+      .bind(JSON.stringify({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } }), me.id).run();
+    return json({ ok: true });
+  }
+
+  if (route === "DELETE devices") {
+    await db.prepare("DELETE FROM devices WHERE id=?").bind(b || "").run();
+    return json({ ok: true });
+  }
+
+  if (route === "POST transfers" && !b) {
+    const { id, targets, meta, size } = await body();
+    need(ID.test(id) && str(meta, 2000) && Number.isInteger(size) && size >= 0, "Bad request");
+    need(size <= MAX_FILE, "Files can be up to 100 MB.", 413);
+    need(Array.isArray(targets) && targets.length > 0 && targets.length <= 20 && targets.every((x) => str(x, 32)), "Choose a device.");
+    const known = (await db.prepare("SELECT id FROM devices").all()).results.map((x) => x.id);
+    need(targets.every((x) => known.includes(x)), "One of those devices was removed.");
+    const used = await db.prepare("SELECT COALESCE(SUM(size),0) n FROM transfers WHERE status!='expired'").first("n");
+    need(used + size <= MAX_STORED, "Too much waiting to be collected. Delete some transfers first.", 507);
+    const chunks = Math.max(1, Math.ceil(size / CHUNK));
+    const r = await db.prepare("INSERT OR IGNORE INTO transfers VALUES (?,?,?,?,?,?,'uploading',?,?)")
+      .bind(id, me.id, JSON.stringify([...new Set(targets)]), meta, size, chunks, now, now + DAY).run();
+    need(r.meta.changes === 1, "Duplicate transfer", 409);
+    return json({ chunks });
+  }
+
+  if (a === "transfers" && ID.test(b || "")) {
+    const t = await db.prepare("SELECT * FROM transfers WHERE id=?").bind(b).first();
+    const targets = t ? JSON.parse(t.targets) : [];
+    need(t && (t.sender === me.id || targets.includes(me.id)), "Not found", 404);
+    const n = Number(c);
+    const chunkOk = /^\d+$/.test(c || "") && n < t.chunks;
+
+    if (req.method === "DELETE" && !c) {
+      await env.FILES.delete(keys(t));
+      await db.prepare("DELETE FROM transfers WHERE id=?").bind(b).run();
+      return json({ ok: true });
+    }
+    need(t.expires > now && t.status !== "expired", "This file has expired.", 410);
+
+    if (req.method === "PUT" && chunkOk) {
+      need(t.sender === me.id && t.status === "uploading", "Not allowed", 403);
+      const plain = n < t.chunks - 1 ? CHUNK : t.size - n * CHUNK;
+      need(Number(req.headers.get("content-length")) === plain + 28, "Wrong chunk size"); // 12-byte IV + 16-byte tag
+      await env.FILES.put(`${b}/${n}`, req.body);
+      return json({ ok: true });
+    }
+    if (req.method === "POST" && c === "complete") {
+      need(t.sender === me.id && t.status === "uploading", "Not allowed", 403);
+      need((await env.FILES.list({ prefix: `${b}/` })).objects.length === t.chunks, "Upload is incomplete", 409);
+      await db.prepare("UPDATE transfers SET status='ready', expires=? WHERE id=?").bind(now + DAY, b).run();
+      const vapid = await vapidKeys(db);
+      const { results } = await db.prepare("SELECT id,push FROM devices WHERE push IS NOT NULL").all();
+      const to = results.filter((d) => targets.includes(d.id));
+      const sent = await Promise.all(to.map(async (d) => {
+        try {
+          const r = await sendPush(JSON.parse(d.push), JSON.stringify({ id: b, meta: t.meta, from: me.name }), vapid, url.origin);
+          if (r.status === 404 || r.status === 410) await db.prepare("UPDATE devices SET push=NULL WHERE id=?").bind(d.id).run();
+          if (!r.ok) console.log("push failed", r.status, await r.text());
+          return r.ok;
+        } catch (e) { console.log("push error", e.message); return false; }
+      }));
+      return json({ notified: sent.filter(Boolean).length, targets: targets.length });
+    }
+    if (req.method === "GET" && chunkOk) {
+      need(t.status === "ready", "Not ready", 409);
+      const o = await env.FILES.get(`${b}/${n}`);
+      need(o, "This file has expired.", 410);
+      return new Response(o.body, { headers: { "Content-Type": "application/octet-stream", "Content-Length": String(o.size), "Cache-Control": "no-store" } });
+    }
+  }
+  throw new Fail(404, "Not found");
+}
+
+async function cleanup(env) {
+  const now = Date.now();
+  await init(env.DB);
+  const { results } = await env.DB.prepare("SELECT id,chunks FROM transfers WHERE expires<=? AND status!='expired' LIMIT 50").bind(now).all();
+  if (results.length) {
+    await env.FILES.delete(results.flatMap(keys));
+    await env.DB.batch(results.map((t) => env.DB.prepare("UPDATE transfers SET status='expired' WHERE id=?").bind(t.id)));
+  }
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM transfers WHERE status='expired' AND created<?").bind(now - 7 * DAY),
+    env.DB.prepare("DELETE FROM pairs WHERE expires<?").bind(now),
+  ]);
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    if (!new URL(req.url).pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
+    try { return await api(req, env, ctx); }
+    catch (e) {
+      if (e instanceof Fail) return json({ error: e.message }, e.status);
+      console.error(e);
+      return json({ error: "Something went wrong on the server." }, 500);
+    }
+  },
+  scheduled: (_e, env, ctx) => ctx.waitUntil(cleanup(env)),
+};
