@@ -12,7 +12,7 @@ The database and bucket named in `wrangler.jsonc` must exist in your Cloudflare 
 
 ## Use
 - First device: "Set up with Face ID". This creates one passkey (needs iOS 18 / macOS 15 or a current Chrome).
-- Other devices: open the site and continue with the same passkey, or use a one-time code from "Add a device".
+- Other devices: open the site and continue with the same passkey, or tap "Ask to join" and allow it on a connected device after checking the number matches.
 - iPhone/iPad: add to the Home Screen first, then open it from there.
 - Lost the passkey and every device: `DELETE FROM passkeys; DELETE FROM devices;` in the D1 console, then set up again.
 

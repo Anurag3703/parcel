@@ -16,7 +16,7 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<p id="msg" role="status" hidden></p>
+<p id="msg" role="status" popover="manual"></p>
 
 <main id="front" hidden>
   <h1>Parcel</h1>
@@ -31,14 +31,12 @@
     <p id="welcomeText"></p>
     <label>Name for this device <input id="name" maxlength="40" autocomplete="off"></label>
     <button class="primary big" id="passkey"></button>
-    <details id="other"><summary>Use a one-time code instead</summary>
-      <p class="dim">On a connected device, open Devices, then choose Use a one-time code.</p>
-      <form id="pairForm">
-        <label>One-time code <input id="code" class="code" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
-        <div class="row"><button>Connect</button><button type="button" id="scan">Scan QR code</button></div>
-      </form>
-      <div id="scanner" hidden><video id="video" playsinline muted></video><button id="stopScan">Stop scanning</button></div>
-    </details>
+    <div id="joinBox">
+      <button class="big" id="askJoin">Ask to join</button>
+      <p class="dim">No passkey here? Your connected devices get a notification and can allow or deny this one.</p>
+    </div>
+    <div id="waiting" hidden><p>Waiting for approval. Open Parcel on a connected device and check it shows this number:</p>
+      <p class="number" id="waitNumber"></p><button id="cancelJoin">Cancel</button></div>
   </section>
 </main>
 
@@ -56,12 +54,18 @@
       </svg>
       <b id="hubTitle">Choose files</b><span id="dropTo"></span>
     </label>
+    <button id="write">Send text instead</button>
     <div id="flights" aria-hidden="true"></div>
   </div>
   <div id="edge" aria-hidden="true"></div>
   <div id="sheet">
     <div id="notify" hidden><p>Get a notification when something arrives here.</p><button class="primary" id="enable">Turn on notifications</button></div>
-    <form id="noteForm"><label for="note" class="sr">Note or link</label><textarea id="note" rows="1" maxlength="5000" placeholder="Write a note or paste a link"></textarea><button class="primary">Send</button></form>
+    <form id="noteForm">
+      <h2 id="writeTitle">Send text</h2>
+      <input id="subject" maxlength="200" placeholder="Subject (optional)" aria-label="Subject" autocomplete="off">
+      <div id="note" contenteditable="true" role="textbox" aria-multiline="true" aria-labelledby="writeTitle" data-hint="Write or paste a link, a message or an email template. Formatting is kept."></div>
+      <div class="row end"><span class="dim" id="noteTo"></span><button class="primary">Send text</button></div>
+    </form>
     <h2>Your parcels</h2>
     <ul id="files"></ul>
     <div id="space"><label for="meter" id="spaceText"></label><meter id="meter" min="0" max="1" high="0.8"></meter></div>
@@ -73,13 +77,18 @@
   <ul id="devices"></ul>
   <h3>Add a device</h3>
   <div id="siteQr"></div>
-  <p>Scan this with the other device's camera, or open <b id="siteUrl"></b>. Then continue with your passkey.</p>
-  <button id="useCode">Use a one-time code</button>
-  <div id="pairing" hidden><div id="qr"></div><p class="code" id="pairCode"></p>
-    <p class="dim">For a device without your passkey. It works once and lasts 10 minutes. Don't share it: it gives access to your files.</p></div>
+  <p>Scan this with the other device's camera, or open <b id="siteUrl"></b>. Continue with your passkey there, or tap <b>Ask to join</b> and approve it here.</p>
+  <label class="check"><input type="checkbox" id="asking"> Let new devices ask to join</label>
+</dialog>
+<dialog id="askDialog" aria-labelledby="askTitle">
+  <h2 id="askTitle"></h2>
+  <p id="askPlace"></p>
+  <p>Check that the new device shows this number:</p>
+  <p class="number" id="askNumber"></p>
+  <p>If you allow it, it can open, send and delete your files.</p>
+  <div class="row"><button id="deny">Deny</button><button class="primary" id="allow">Allow</button></div>
 </dialog>
 <script src="/vendor/qrcode.js"></script>
-<script src="/vendor/jsQR.js" defer></script>
 <script src="/shared.js"></script>
 <script src="/app.js"></script>
 </body>

@@ -20,13 +20,13 @@ const str = (v, max) => typeof v === "string" && v.length > 0 && v.length <= max
 let ready;
 const init = (db) => (ready ??= db.batch([
   `CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT UNIQUE NOT NULL, push TEXT, created INTEGER, seen INTEGER)`,
-  `CREATE TABLE IF NOT EXISTS pairs (lookup TEXT PRIMARY KEY, wrapped TEXT NOT NULL, expires INTEGER)`,
   `CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, sender TEXT NOT NULL, targets TEXT NOT NULL, meta TEXT NOT NULL, size INTEGER, chunks INTEGER, status TEXT, created INTEGER, expires INTEGER)`,
   `CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS attempts (ip TEXT, at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, spki TEXT NOT NULL, wrapped TEXT NOT NULL, created INTEGER)`,
   `CREATE TABLE IF NOT EXISTS receipts (transfer TEXT, device TEXT, at INTEGER, PRIMARY KEY (transfer, device))`,
   `CREATE TABLE IF NOT EXISTS counters (month TEXT, kind TEXT, n INTEGER, PRIMARY KEY (month, kind))`,
+  `CREATE TABLE IF NOT EXISTS joins (id TEXT PRIMARY KEY, secret TEXT NOT NULL, name TEXT NOT NULL, pub TEXT NOT NULL, place TEXT, ip TEXT, status TEXT, wrapped TEXT, expires INTEGER)`,
   `CREATE TABLE IF NOT EXISTS challenges (c TEXT PRIMARY KEY, expires INTEGER)`,
 ].map((s) => db.prepare(s))).catch((e) => { ready = null; throw e; }));
 
@@ -38,6 +38,18 @@ async function vapidKeys(db) {
     v = await get();
   }
   return JSON.parse(v);
+}
+
+async function notify(env, origin, devices, payload) {
+  const vapid = await vapidKeys(env.DB);
+  return Promise.all(devices.map(async (d) => {
+    try {
+      const r = await sendPush(JSON.parse(d.push), JSON.stringify(payload), vapid, origin);
+      if (r.status === 404 || r.status === 410) await env.DB.prepare("UPDATE devices SET push=NULL WHERE id=?").bind(d.id).run();
+      if (!r.ok) console.log("push failed", r.status, await r.text());
+      return r.ok;
+    } catch (e) { console.log("push error", e.message); return false; }
+  }));
 }
 
 async function addDevice(db, name) {
@@ -75,6 +87,9 @@ async function api(req, env, ctx) {
     need(row, "That took too long. Try again.", 403);
   };
 
+  const asking = async () => (await db.prepare("SELECT v FROM config WHERE k='asking'").first("v")) !== "0";
+  const pushable = async (except = "") => (await db.prepare("SELECT id,push FROM devices WHERE push IS NOT NULL AND id!=?").bind(except).all()).results;
+
   if (route === "GET status") return json({ claimed: await claimed() });
 
   if (route === "POST challenge") {
@@ -108,15 +123,42 @@ async function api(req, env, ctx) {
     await spend(clientData, "webauthn.get");
     const k = await db.prepare("SELECT * FROM passkeys WHERE id=?").bind(id).first();
     need(k && await checkAuthData(authData, url.hostname) && await verifyAssertion(k.spki, authData, clientData, signature), "That passkey doesn't belong to this Parcel.", 403);
-    return json({ ...(await addDevice(db, name)), wrapped: k.wrapped });
+    const added = await addDevice(db, name);
+    ctx.waitUntil(notify(env, url.origin, await pushable(added.deviceId), { joined: name }));
+    return json({ ...added, wrapped: k.wrapped });
   }
 
-  if (route === "POST claim") {
-    const { lookup, name } = await body();
-    need(ID.test(lookup) && str(name, 40), "Bad request");
-    const p = await db.prepare("DELETE FROM pairs WHERE lookup=? AND expires>? RETURNING wrapped").bind(lookup, now).first();
-    need(p, "That pairing code is wrong, used or expired. Make a new one.", 404);
-    return json({ ...(await addDevice(db, name)), wrapped: p.wrapped });
+  // A device without the passkey asks; someone on a connected device allows or denies it.
+  if (route === "POST ask" && !b) {
+    const { name, pub } = await body();
+    need(str(name, 40) && /^[A-Za-z0-9_-]{87}$/.test(pub || ""), "Bad request");
+    need(await claimed(), "Set up Parcel first.", 409);
+    need(await asking(), "This Parcel isn't taking new devices right now.", 403);
+    const ip = req.headers.get("cf-connecting-ip") || "local", from = now - 6e5;
+    need(!(await db.prepare("SELECT 1 FROM attempts WHERE ip=? AND at>?").bind(`deny:${ip}`, now).first()), "This request was denied. Try again later.", 403);
+    await db.prepare("INSERT INTO attempts VALUES (?,?)").bind(`ask:${ip}`, now).run();
+    const n = await db.prepare("SELECT COUNT(*) everyone, SUM(ip=?) mine FROM attempts WHERE ip LIKE 'ask:%' AND at>?").bind(`ask:${ip}`, from).first();
+    need(n.mine <= 3 && n.everyone <= 8, "Too many requests. Wait 10 minutes.", 429);
+    const id = rand(16), secret = rand(32);
+    const place = [req.cf?.city, req.cf?.country].filter(Boolean).join(", ").slice(0, 80);
+    await db.batch([
+      db.prepare("DELETE FROM joins WHERE expires<?").bind(now),
+      db.prepare("INSERT INTO joins VALUES (?,?,?,?,?,?,'pending',NULL,?)").bind(id, await sha(secret), name, pub, place, ip, now + 6e5),
+    ]);
+    ctx.waitUntil(notify(env, url.origin, await pushable(), { join: name, place }));
+    return json({ id, secret });
+  }
+  if (route === "POST ask" && ID.test(b) && (c === "check" || c === "cancel")) {
+    const { secret } = await body();
+    need(str(secret, 64), "Bad request");
+    const row = await db.prepare("SELECT * FROM joins WHERE id=? AND secret=? AND expires>?").bind(b, await sha(secret), now).first();
+    need(row, "The request expired. Ask again.", 410);
+    if (c === "check" && row.status === "pending") return json({ status: "pending" });
+    // Deleting first makes an approval usable exactly once.
+    const gone = await db.prepare("DELETE FROM joins WHERE id=? AND status=? RETURNING id").bind(b, row.status).first();
+    if (c === "cancel" || !gone) return json({ status: "gone" });
+    if (row.status !== "allowed") return json({ status: "denied" });
+    return json({ status: "allowed", ...(await addDevice(db, row.name)), wrapped: row.wrapped });
   }
 
   // Everything below needs a paired device.
@@ -126,27 +168,35 @@ async function api(req, env, ctx) {
   if (now - me.seen > 6e4) await db.prepare("UPDATE devices SET seen=? WHERE id=?").bind(now, me.id).run();
 
   if (route === "GET me") {
-    const [d, t, r, u] = await db.batch([
+    const [d, t, r, u, j] = await db.batch([
       db.prepare("SELECT id,name,seen,push IS NOT NULL AS push FROM devices ORDER BY created"),
       db.prepare(`SELECT id,sender,targets,meta,size,chunks,status,created,expires FROM transfers
         WHERE status!='uploading' AND (sender=?1 OR EXISTS (SELECT 1 FROM json_each(targets) WHERE value=?1))
         ORDER BY created DESC LIMIT 50`).bind(me.id),
       db.prepare("SELECT transfer,device FROM receipts"),
       db.prepare("SELECT COALESCE(SUM(size),0) n FROM transfers WHERE status!='expired'"),
+      db.prepare("SELECT id,name,pub,place FROM joins WHERE status='pending' AND expires>? ORDER BY expires").bind(now),
     ]);
     return json({
-      id: me.id, devices: d.results, vapid: (await vapidKeys(db)).publicKey, used: u.results[0].n, limit: MAX_STORED,
+      id: me.id, devices: d.results, vapid: (await vapidKeys(db)).publicKey, used: u.results[0].n, asks: j.results, asking: await asking(), limit: MAX_STORED,
       transfers: t.results.map((x) => ({ ...x, targets: JSON.parse(x.targets), got: r.results.filter((y) => y.transfer === x.id).map((y) => y.device), status: x.expires <= now ? "expired" : x.status })),
     });
   }
 
-  if (route === "POST pair") {
-    const { lookup, wrapped } = await body();
-    need(ID.test(lookup) && str(wrapped, 200), "Bad request");
-    await db.batch([
-      db.prepare("DELETE FROM pairs WHERE expires<?").bind(now),
-      db.prepare("INSERT INTO pairs VALUES (?,?,?)").bind(lookup, wrapped, now + 6e5),
-    ]);
+  if (route === "POST answer") {
+    const { id, allow, wrapped } = await body();
+    need(ID.test(id) && typeof allow === "boolean" && (!allow || str(wrapped, 400)), "Bad request");
+    const row = await db.prepare("UPDATE joins SET status=?, wrapped=? WHERE id=? AND status='pending' AND expires>? RETURNING ip")
+      .bind(allow ? "allowed" : "denied", allow ? wrapped : null, id, now).first();
+    need(row, "That request was already answered or has expired.", 410);
+    // A future timestamp keeps the block for an hour.
+    if (!allow) await db.prepare("INSERT INTO attempts VALUES (?,?)").bind(`deny:${row.ip}`, now + 36e5).run();
+    return json({ ok: true });
+  }
+
+  if (route === "POST asking") {
+    const { on } = await body();
+    await db.prepare("INSERT INTO config VALUES ('asking',?) ON CONFLICT DO UPDATE SET v=excluded.v").bind(on ? "1" : "0").run();
     return json({ ok: true });
   }
 
@@ -213,17 +263,8 @@ async function api(req, env, ctx) {
       await count(db, "write", MAX_WRITES);
       need((await env.FILES.list({ prefix: `${b}/` })).objects.length === t.chunks, "Upload is incomplete", 409);
       await db.prepare("UPDATE transfers SET status='ready', expires=? WHERE id=?").bind(now + DAY, b).run();
-      const vapid = await vapidKeys(db);
-      const { results } = await db.prepare("SELECT id,push FROM devices WHERE push IS NOT NULL").all();
-      const to = results.filter((d) => targets.includes(d.id));
-      const sent = await Promise.all(to.map(async (d) => {
-        try {
-          const r = await sendPush(JSON.parse(d.push), JSON.stringify({ id: b, meta: t.meta, from: me.name }), vapid, url.origin);
-          if (r.status === 404 || r.status === 410) await db.prepare("UPDATE devices SET push=NULL WHERE id=?").bind(d.id).run();
-          if (!r.ok) console.log("push failed", r.status, await r.text());
-          return r.ok;
-        } catch (e) { console.log("push error", e.message); return false; }
-      }));
+      const to = (await pushable()).filter((d) => targets.includes(d.id));
+      const sent = await notify(env, url.origin, to, { id: b, meta: t.meta, from: me.name });
       return json({ notified: sent.filter(Boolean).length, targets: targets.length });
     }
     if (req.method === "POST" && c === "got") {
@@ -253,7 +294,7 @@ async function cleanup(env) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM transfers WHERE status='expired' AND created<?").bind(now - 7 * DAY),
     env.DB.prepare("DELETE FROM receipts WHERE transfer NOT IN (SELECT id FROM transfers)"),
-    env.DB.prepare("DELETE FROM pairs WHERE expires<?").bind(now),
+    env.DB.prepare("DELETE FROM joins WHERE expires<?").bind(now),
   ]);
 }
 

@@ -37,13 +37,17 @@ function open_(key, data, label) {
 const sealMeta = async (key, id, meta) => b64(await seal(key, enc.encode(JSON.stringify(meta)), `meta:${id}`));
 const openMeta = async (key, id, s) => JSON.parse(dec.decode(await open_(key, unb64(s), `meta:${id}`)));
 
-// Pairing: a 16-character one-time code (80 bits). The server sees only a derived
-// lookup ID and the encryption key wrapped with a second derived key.
-const ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const newCode = () => [...crypto.getRandomValues(new Uint8Array(16))].map((x) => ALPHA[x % 32]).join("");
-const cleanCode = (s) => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
-async function codeKeys(code) {
-  const base = await crypto.subtle.importKey("raw", enc.encode(code), "HKDF", false, ["deriveBits"]);
-  const d = (info, bits) => crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: enc.encode("parcel-pair"), info: enc.encode(info) }, base, bits);
-  return { lookup: toHex(await d("lookup", 128)), wrap: await aes(await d("wrap", 256)) };
+// Approving a new device: the file key is wrapped to a one-time key made on that device,
+// so the server passes it along without being able to read it.
+const b64url = (b) => b64(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64url = (s) => unb64(s.replace(/-/g, "+").replace(/_/g, "/"));
+const EC = { name: "ECDH", namedCurve: "P-256" };
+async function sharedKey(priv, pubRaw) {
+  const pub = await crypto.subtle.importKey("raw", pubRaw, EC, false, []);
+  const base = await crypto.subtle.importKey("raw", await crypto.subtle.deriveBits({ name: "ECDH", public: pub }, priv, 256), "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: enc.encode("parcel"), info: enc.encode("join") }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function checkNumber(pub) { // shown on both screens so you approve the device in your hand
+  const d = new DataView(await crypto.subtle.digest("SHA-256", enc.encode(pub)));
+  return String(d.getUint32(0) % 1e6).padStart(6, "0").replace(/(...)/, "$1 ");
 }

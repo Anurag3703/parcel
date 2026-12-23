@@ -1,11 +1,13 @@
 const $ = (id) => document.getElementById(id);
 const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
-let me, key, state, reg, busy = false, highlight = "", stream;
+let me, key, state, reg, busy = false, highlight = "";
 const unchecked = new Set(), saved = new Map();
 
 const show = (id, on = true) => { $(id).hidden = !on; };
-function say(text, bad = false) { $("msg").textContent = text; $("msg").className = bad ? "bad" : ""; show("msg", !!text); clearTimeout(say.t); if (text && !bad) say.t = setTimeout(() => show("msg", false), 6000); }
+function say(text, bad = false) { $("msg").textContent = text; $("msg").className = bad ? "bad" : ""; const m = $("msg"); clearTimeout(say.t);
+  if (m.matches(":popover-open")) m.hidePopover();
+  if (text) { m.showPopover(); say.t = setTimeout(() => say(""), bad ? 12000 : 6000); } }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { console.error(e); say(e.message || "Something went wrong.", true); } };
 function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
 const size = (n) => n < 1e3 ? `${n} B` : n < 1e6 ? `${Math.round(n / 1e3)} KB` : `${(n / 1e6).toFixed(1)} MB`;
@@ -40,20 +42,72 @@ async function join(identity) {
   history.replaceState(null, "", "/");
   say(""); await start();
 }
-async function pair(input) {
-  const code = cleanCode(input);
-  if (code.length !== 16) throw new Error("The pairing code has 16 characters.");
-  const name = deviceName(), k = await codeKeys(code);
-  const r = await (await call("POST", "claim", { lookup: k.lookup, name })).json();
-  await join({ id: r.deviceId, token: r.token, key: new Uint8Array(await open_(k.wrap, unb64(r.wrapped), "pair")) });
+// Without the passkey: ask, show a number, and wait for a connected device to allow it.
+let request = null;
+const showWaiting = (on) => { show("waiting", on); show("joinBox", !on && claimed); $("passkey").disabled = on; };
+$("askJoin").onclick = guard(async () => {
+  const name = deviceName(), pair = await crypto.subtle.generateKey(EC, false, ["deriveBits"]);
+  const pub = b64url(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const mine = request = { ...(await (await call("POST", "ask", { name, pub })).json()) };
+  $("waitNumber").textContent = await checkNumber(pub);
+  say(""); showWaiting(true);
+  try {
+    while (request === mine) {
+      await new Promise((r) => setTimeout(r, 2500));
+      if (request !== mine) return;
+      let r;
+      try { r = await (await call("POST", `ask/${mine.id}/check`, { secret: mine.secret })).json(); }
+      catch (e) { if (e.status) throw e; continue; } // offline for a moment: keep waiting
+      if (r.status === "denied") throw new Error("The request was denied.");
+      if (r.status === "gone") throw new Error("The request ended. Ask again.");
+      if (r.status === "allowed") {
+        const [from, sealed] = r.wrapped.split(".");
+        const k = await sharedKey(pair.privateKey, unb64url(from));
+        request = null;
+        return await join({ id: r.deviceId, token: r.token, key: new Uint8Array(await open_(k, unb64(sealed), "join")) });
+      }
+    }
+  } finally { if (request === mine) request = null; showWaiting(false); }
+});
+$("cancelJoin").onclick = () => { const r = request; request = null; showWaiting(false); if (r) call("POST", `ask/${r.id}/cancel`, { secret: r.secret }).catch(() => {}); };
+
+// On a connected device: allow or deny.
+let current = null;
+const later = new Set();
+async function showAsk() {
+  const next = state.asks.find((a) => !later.has(a.id)), box = $("askDialog");
+  if (current && !state.asks.some((a) => a.id === current.id)) { current = null; box.close(); }
+  if (current || !next) return;
+  current = next;
+  $("askTitle").textContent = `"${next.name}" wants to join`;
+  $("askPlace").textContent = next.place ? `Asking from near ${next.place}. The location is approximate.` : "";
+  $("askNumber").textContent = await checkNumber(next.pub);
+  if (!box.open) box.showModal();
 }
-$("pairForm").onsubmit = (e) => { e.preventDefault(); guard(pair)($("code").value); };
-const b64url = (b) => b64(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+$("askDialog").addEventListener("cancel", () => { if (current) later.add(current.id); current = null; });
+const answer = (allow) => guard(async () => {
+  const a = current;
+  if (!a) return;
+  let wrapped;
+  if (allow) {
+    const pair = await crypto.subtle.generateKey(EC, false, ["deriveBits"]);
+    const k = await sharedKey(pair.privateKey, unb64url(a.pub));
+    wrapped = `${b64url(await crypto.subtle.exportKey("raw", pair.publicKey))}.${b64(await seal(k, me.key, "join"))}`;
+  }
+  later.add(a.id); current = null; $("askDialog").close();
+  await call("POST", "answer", { id: a.id, allow, wrapped });
+  say(allow ? `${a.name} can join now.` : `${a.name} was denied.`);
+  await refresh();
+});
+$("allow").onclick = answer(true);
+$("deny").onclick = answer(false);
+$("asking").onchange = guard(async (e) => { await call("POST", "asking", { on: e.target.checked }); say(e.target.checked ? "New devices can ask to join." : "New devices can't ask to join. Your passkey still works."); });
+
 const PRF = { prf: { eval: { first: enc.encode("parcel-unlock-v1") } } };
 const bio = /iPhone/.test(navigator.userAgent) ? "Face ID" : ios ? "Face ID or Touch ID" : "Touch ID or passkey";
 let claimed = false, pending = null;
 async function ask(kind, options) {
-  if (!window.PublicKeyCredential) throw new Error("This browser doesn't support passkeys. Update it, or use a one-time code.");
+  if (!window.PublicKeyCredential) throw new Error("This browser doesn't support passkeys. Update it, or ask to join instead.");
   const { challenge } = await (await call("POST", "challenge")).json();
   const publicKey = { challenge: Uint8Array.from(challenge.match(/../g), (x) => parseInt(x, 16)), extensions: PRF, ...options };
   try { return await navigator.credentials[kind]({ publicKey }); }
@@ -83,7 +137,7 @@ $("passkey").onclick = guard(async () => {
   try {
     if (claimed) {
       const c = await getPasskey(), wrap = await unlockKey(c), r = c.response;
-      if (!wrap) throw new Error(`${OLD}, or use a one-time code.`);
+      if (!wrap) throw new Error(`${OLD}, or ask to join instead.`);
       const d = await (await call("POST", "login", { id: c.id, clientData: b64url(r.clientDataJSON), authData: b64url(r.authenticatorData), signature: b64url(r.signature), name })).json();
       return await join({ id: d.deviceId, token: d.token, key: new Uint8Array(await open_(wrap, unb64(d.wrapped), "passkey")) });
     }
@@ -116,42 +170,12 @@ function labelWelcome() {
     ? "Use the passkey you made for Parcel. If it's on your phone, choose the phone option and scan the code your browser shows."
     : "Create one passkey and use it to connect all your devices. iCloud Keychain shares it with devices on the same Apple Account.";
   $("passkey").textContent = claimed ? `Continue with ${bio}` : `Set up with ${bio}`;
-  show("other", claimed);
+  showWaiting(!!request);
 }
 const drawQr = (id, text) => { const q = qrcode(0, "M"); q.addData(text); q.make(); $(id).innerHTML = q.createSvgTag({ cellSize: 4, margin: 16, scalable: true }); };
-$("openDevices").onclick = () => { drawQr("siteQr", location.origin); $("siteUrl").textContent = location.host; show("pairing", false); $("devicesDialog").showModal(); };
+$("openDevices").onclick = () => { drawQr("siteQr", location.origin); $("siteUrl").textContent = location.host; $("asking").checked = state.asking; $("devicesDialog").showModal(); };
 $("closeDevices").onclick = () => $("devicesDialog").close();
 $("devicesDialog").onclick = (e) => { if (e.target === $("devicesDialog")) $("devicesDialog").close(); };
-$("useCode").onclick = guard(async () => {
-  const code = newCode(), k = await codeKeys(code);
-  await call("POST", "pair", { lookup: k.lookup, wrapped: b64(await seal(k.wrap, me.key, "pair")) });
-  drawQr("qr", `${location.origin}/#pair=${code}`);
-  $("pairCode").textContent = code.match(/.{4}/g).join("-");
-  show("pairing");
-});
-function stopScan() { stream?.getTracks().forEach((t) => t.stop()); stream = null; show("scanner", false); }
-$("stopScan").onclick = stopScan;
-$("scan").onclick = guard(async () => {
-  deviceName();
-  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); }
-  catch { throw new Error("Camera not available. Type the code instead."); }
-  show("scanner");
-  const v = $("video"), c = document.createElement("canvas"), x = c.getContext("2d", { willReadFrequently: true });
-  v.srcObject = stream; await v.play();
-  const tick = () => {
-    if (!stream) return;
-    if (v.videoWidth) {
-      const s = Math.min(1, 640 / v.videoWidth);
-      c.width = v.videoWidth * s; c.height = v.videoHeight * s;
-      x.drawImage(v, 0, 0, c.width, c.height);
-      const m = jsQR(x.getImageData(0, 0, c.width, c.height).data, c.width, c.height)?.data.match(/#pair=([A-Z0-9]{16})$/);
-      if (m) { stopScan(); return guard(pair)(m[1]); }
-    }
-    setTimeout(tick, 150);
-  };
-  tick();
-});
-
 // ---- Notifications ----
 async function syncPush() {
   if (!reg?.pushManager || !("Notification" in window)) return show("notify", false);
@@ -174,7 +198,7 @@ let places = new Map();
 function arrange() {
   const s = $("stage"), W = s.clientWidth, H = s.clientHeight, list = [...document.querySelectorAll(".device")];
   if (!W) return;
-  const z = W >= 900 ? 1.5 : 1, hub = { x: W / 2, y: H - (z > 1 ? 195 : 165) }, n = list.length, rx = Math.min(W / 2 - 66, 460), ry = hub.y - (z > 1 ? 150 : 142);
+  const z = W >= 900 ? 1.5 : 1, hub = { x: W / 2, y: H - (z > 1 ? 251 : 221) }, n = list.length, rx = Math.min(W / 2 - 66, 460), ry = hub.y - (z > 1 ? 150 : 142);
   const spread = n < 2 ? 0 : Math.min(138, 43 * n);
   places = new Map();
   $("routes").replaceChildren(...list.map((d, i) => {
@@ -277,10 +301,58 @@ async function sendAll(items, targets = chosen()) {
   } finally { busy = false; $("stage").classList.remove("sending"); $("file").value = ""; describeTargets(); await refresh().catch(() => {}); }
 }
 const sendFiles = guard((list, targets) => sendAll([...list].map((f) => [f, { name: f.name.slice(0, 200), type: f.type.slice(0, 100) }]), targets));
-const sendText = (text) => sendAll([[new Blob([text]), { name: text.replace(/\s+/g, " ").slice(0, 60), kind: "text" }]]);
+$("write").onclick = () => { $("noteForm").scrollIntoView({ behavior: still.matches ? "auto" : "smooth", block: "center" }); $("note").focus({ preventScroll: true }); };
 $("file").onchange = (e) => sendFiles(e.target.files);
-$("noteForm").onsubmit = (e) => { e.preventDefault(); guard(async () => { const t = $("note").value.trim(); if (t && await sendText(t)) $("note").value = ""; })(); };
-$("note").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !ios) { e.preventDefault(); $("noteForm").requestSubmit(); } };
+
+// ---- Rich text: only plain formatting survives, both when sending and when showing ----
+const TAGS = new Set("A B STRONG I EM U S BR P DIV SPAN UL OL LI H1 H2 H3 H4 BLOCKQUOTE PRE CODE HR TABLE THEAD TBODY TFOOT TR TD TH FONT CENTER SUP SUB".split(" "));
+const DROP = new Set("SCRIPT STYLE TITLE HEAD META LINK IFRAME OBJECT EMBED SVG MATH TEMPLATE NOSCRIPT FORM INPUT BUTTON TEXTAREA SELECT IMG VIDEO AUDIO".split(" "));
+const STYLES = "color background-color font-weight font-style font-size font-family line-height text-align text-decoration text-transform letter-spacing width max-width border border-top border-bottom border-left border-right border-radius border-collapse padding padding-top padding-bottom padding-left padding-right margin margin-top margin-bottom margin-left margin-right vertical-align".split(" ");
+const safeLink = (u) => { try { return ["http:", "https:", "mailto:", "tel:"].includes(new URL(u).protocol) ? new URL(u).href : null; } catch { return null; } };
+function clean(html) {
+  const walk = (from, to) => {
+    for (const n of from.childNodes) {
+      if (n.nodeType === 3) { to.append(n.data); continue; }
+      const tag = n.nodeType === 1 && n.nodeName.toUpperCase();
+      if (!tag || DROP.has(tag)) continue;
+      if (!TAGS.has(tag)) { walk(n, to); continue; }
+      const c = document.createElement(tag);
+      const link = tag === "A" && safeLink(n.getAttribute("href"));
+      if (link) { c.href = link; c.target = "_blank"; c.rel = "noopener noreferrer"; }
+      for (const a of ["colspan", "rowspan", "align", "bgcolor", "cellpadding", "cellspacing", "width", "color"]) if (/^[#\w%.]{1,20}$/.test(n.getAttribute(a) || "")) c.setAttribute(a, n.getAttribute(a));
+      for (const rule of (n.getAttribute("style") || "").split(";")) {
+        const at = rule.indexOf(":"), k = rule.slice(0, at).trim().toLowerCase(), v = rule.slice(at + 1).trim();
+        if (STYLES.includes(k) && !/url|expression|image|[\\<>@]/i.test(v)) c.style.setProperty(k, v);
+      }
+      walk(n, c);
+      to.append(c);
+    }
+    return to;
+  };
+  return walk(new DOMParser().parseFromString(html, "text/html").body, document.createElement("div"));
+}
+const escapeHtml = (t) => t.replace(/[&<>"]/g, (x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[x]);
+const textToHtml = (t) => escapeHtml(t).replace(/https?:\/\/[^\s<]+[^\s<.,;:!?)\]]/g, (u) => `<a href="${u}">${u}</a>`).replace(/\r?\n/g, "<br>");
+$("note").addEventListener("paste", (e) => {
+  const html = e.clipboardData.getData("text/html"), text = e.clipboardData.getData("text/plain");
+  if (e.clipboardData.files.length && !text) return; // a screenshot: sent as a file below
+  e.preventDefault(); e.stopPropagation();
+  const sel = getSelection(), range = sel.getRangeAt(0), box = clean(html || textToHtml(text)), last = box.lastChild;
+  range.deleteContents();
+  const frag = document.createDocumentFragment(); frag.append(...box.childNodes); range.insertNode(frag);
+  if (last) { range.setStartAfter(last); range.collapse(true); sel.removeAllRanges(); sel.addRange(range); }
+});
+async function sendText() {
+  const box = $("note"), subject = $("subject").value.trim(), text = box.innerText.replace(/\u00a0/g, " ").trim();
+  if (!text) { box.focus(); throw new Error("Write or paste something first."); }
+  // Text that was only typed still gets clickable links.
+  const html = box.querySelector("a,[style],b,strong,table,ul,ol,h1,h2,h3") ? clean(box.innerHTML).innerHTML : textToHtml(text);
+  const blob = new Blob([JSON.stringify({ subject, text, html })]);
+  if (blob.size > 1e6) throw new Error("That text is too long. Send it as a file instead.");
+  if (await sendAll([[blob, { name: (subject || text).replace(/\s+/g, " ").slice(0, 60), kind: "rich" }]])) { box.replaceChildren(); $("subject").value = ""; }
+}
+$("noteForm").onsubmit = (e) => { e.preventDefault(); guard(sendText)(); };
+$("noteForm").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $("noteForm").requestSubmit(); } else if (e.key === "Enter" && e.target === $("subject")) { e.preventDefault(); $("note").focus(); } };
 addEventListener("paste", (e) => { if (me && e.clipboardData?.files.length) { e.preventDefault(); sendFiles(e.clipboardData.files); } });
 
 // Drop anywhere for the chosen devices, or straight onto one device for just that one.
@@ -334,9 +406,17 @@ async function download(t, meta, btn) {
   } finally { btn.disabled = false; await renderFiles(); }
 }
 const texts = new Map();
-async function noteText(t) {
-  if (!texts.has(t.id)) texts.set(t.id, await new Blob(await fetchBlobParts(t)).text());
+async function noteText(t, kind) {
+  if (!texts.has(t.id)) {
+    const raw = await new Blob(await fetchBlobParts(t)).text();
+    texts.set(t.id, kind === "rich" ? JSON.parse(raw) : { subject: "", text: raw, html: textToHtml(raw) });
+  }
   return texts.get(t.id);
+}
+async function copyRich(n) { // keeps formatting when pasted into Gmail, Mail or Word
+  const html = clean(n.html).innerHTML;
+  if (window.ClipboardItem) await navigator.clipboard.write([new ClipboardItem({ "text/html": new Blob([html], { type: "text/html" }), "text/plain": new Blob([n.text], { type: "text/plain" }) })]);
+  else await navigator.clipboard.writeText(n.text);
 }
 
 // ---- Rendering ----
@@ -352,20 +432,23 @@ async function renderFiles() {
     const live = t.expires > Date.now() && t.status === "ready", mine = t.sender === me.id, forMe = t.targets.includes(me.id);
     const got = t.targets.filter((x) => t.got.includes(x));
     const who = mine ? `To ${nameList(t.targets)}` : `From ${nameList([t.sender])}`;
-    const isNote = meta.kind === "text", text = isNote && live ? await noteText(t).catch(() => null) : null;
-    const status = !live ? "Expired" : mine ? got.length ? `Opened on ${nameList(got)}` : "Not opened yet" : isNote ? "Note" : size(t.size);
+    const isNote = meta.kind === "text" || meta.kind === "rich", note = isNote && live ? await noteText(t, meta.kind).catch(() => null) : null;
+    const status = !live ? "Expired" : mine ? got.length ? `Opened on ${nameList(got)}` : "Not opened yet" : isNote ? "Text" : size(t.size);
     const actions = el("div", { className: "actions" });
     const add = (label, cls, fn) => { const b = el("button", { textContent: label, className: cls, ariaLabel: `${label} ${meta.name}` }); b.onclick = guard(() => fn(b)); actions.append(b); };
-    if (text !== null) {
-      if (/^https?:\/\/\S+$/i.test(text)) add("Open link", "primary", () => { window.open(text, "_blank", "noopener"); });
-      add("Copy", text && /^https?:/i.test(text) ? "" : "primary", async () => { await navigator.clipboard.writeText(text); say("Copied."); });
+    if (note) {
+      const url = /^https?:\/\/\S+$/i.test(note.text) && safeLink(note.text);
+      if (url) add("Open link", "primary", () => { window.open(url, "_blank", "noopener"); });
+      add("Copy", url ? "" : "primary", async () => { await copyRich(note); say(note.subject ? "Copied the text. The subject has its own button." : "Copied."); });
+      if (note.subject) add("Copy subject", "", async () => { await navigator.clipboard.writeText(note.subject); say("Copied the subject."); });
+      if (note.subject && note.text.length < 1500) add("Open in email", "", () => { location.href = `mailto:?subject=${encodeURIComponent(note.subject)}&body=${encodeURIComponent(note.text.replace(/\r?\n/g, "\r\n"))}`; });
     } else if (live && forMe && !isNote) {
       const f = saved.get(t.id);
       add(f ? "Save" : "Download", "primary", (b) => f ? save(f) : download(t, meta, b));
     }
     add("Delete", "quiet", async () => { if (confirm(`Delete "${meta.name}" for every device?`)) { await call("DELETE", `transfers/${t.id}`); await refresh(); } });
-    const li = el("li", { className: `${t.id === highlight ? "hit" : ""} ${live ? "" : "past"}`, innerHTML: postmark(t, live) });
-    li.append(el("div", { className: "info" }, text !== null ? el("div", { className: "text" }, text) : el("b", {}, meta.name), el("small", {}, who), el("small", {}, status)), actions);
+    const li = el("li", { className: `${t.id === highlight ? "hit" : ""} ${live ? "" : "past"} ${note ? "note" : ""}`, innerHTML: postmark(t, live) });
+    li.append(el("div", { className: "info" }, ...(note ? [note.subject ? el("b", {}, note.subject) : "", Object.assign(clean(note.html), { className: "text" })] : [el("b", {}, meta.name)]), el("small", {}, who), el("small", {}, status)), actions);
     return li;
   }));
   if (turn !== renderNo) return; // a newer render already started
@@ -376,6 +459,7 @@ function describeTargets() {
   if (busy) return;
   const on = chosen();
   $("hubTitle").textContent = "Choose files";
+  $("noteTo").textContent = on.length ? `To ${nameList(on)}` : "";
   $("dropTo").textContent = on.length ? `Going to ${nameList(on)}` : state.devices.length > 1 ? "Tap a device first" : "Open Devices to add another one";
 }
 let known = null;
@@ -408,6 +492,7 @@ async function refresh() {
   const ready = state.transfers.filter((t) => t.status === "ready" && t.targets.includes(me.id));
   if (known) for (const t of ready) if (!known.has(t.id) && places.has(t.sender)) fly([t.sender], { back: true }).to(1);
   known = new Set(ready.map((t) => t.id));
+  showAsk();
   await renderFiles();
 }
 
@@ -420,19 +505,20 @@ async function start() {
     $("name").value ||= /iPhone/.test(navigator.userAgent) ? "iPhone" : ios ? "iPad" : /Mac/.test(navigator.platform) ? "Mac" : "My device";
     claimed = (await (await call("GET", "status")).json()).claimed;
     labelWelcome();
-    if (hash.get("pair")) { $("code").value = hash.get("pair").match(/.{1,4}/g).join("-"); $("other").open = true; }
     return;
   }
   key = await aes(me.key);
   highlight = hash.get("show") || highlight;
+  const wants = hash.get("open");
   if (location.hash) history.replaceState(null, "", "/");
   await refresh();
+  if (wants === "devices") $("openDevices").click();
   syncPush().then(refresh).catch((e) => console.error("push", e));
 }
 const quietRefresh = () => { if (me && !busy && document.visibilityState === "visible") refresh().catch(() => {}); };
 document.addEventListener("visibilitychange", quietRefresh);
 setInterval(quietRefresh, 20000);
-navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data.show) highlight = e.data.show; quietRefresh(); });
+navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data.show) highlight = e.data.show; if (e.data.open === "ask") later.clear(); if (e.data.open === "devices" && me && !$("devicesDialog").open) $("openDevices").click(); quietRefresh(); });
 guard(async () => {
   if (navigator.serviceWorker) { await navigator.serviceWorker.register("/sw.js"); reg = await navigator.serviceWorker.ready; }
   await start();
