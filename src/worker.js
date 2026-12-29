@@ -3,7 +3,7 @@ import { checkClient, checkAuthData, verifyAssertion } from "./passkey.js";
 
 const DAY = 86400e3;
 const CHUNK = 8 * 1024 * 1024;
-const MAX_FILE = 100 * 1024 * 1024;
+const MAX_FILE = 500 * 1024 * 1024;
 const MAX_STORED = 5 * 1024 ** 3; // stay well inside R2's free allowance
 // Hard monthly stops at 80% of R2's free allowance (1M writes, 10M reads), so usage can't turn into a bill.
 const MAX_WRITES = 800e3, MAX_READS = 8e6;
@@ -223,7 +223,7 @@ async function api(req, env, ctx) {
   if (route === "POST transfers" && !b) {
     const { id, targets, meta, size } = await body();
     need(ID.test(id) && str(meta, 2000) && Number.isInteger(size) && size >= 0, "Bad request");
-    need(size <= MAX_FILE, "Files can be up to 100 MB.", 413);
+    need(size <= MAX_FILE, "Files can be up to 500 MB.", 413);
     need(Array.isArray(targets) && targets.length > 0 && targets.length <= 20 && targets.every((x) => str(x, 32)), "Choose a device.");
     const known = (await db.prepare("SELECT id FROM devices").all()).results.map((x) => x.id);
     need(targets.every((x) => known.includes(x)), "One of those devices was removed.");
@@ -286,7 +286,7 @@ async function api(req, env, ctx) {
 async function cleanup(env) {
   const now = Date.now();
   await init(env.DB);
-  const { results } = await env.DB.prepare("SELECT id,chunks FROM transfers WHERE expires<=? AND status!='expired' LIMIT 50").bind(now).all();
+  const { results } = await env.DB.prepare("SELECT id,chunks FROM transfers WHERE expires<=? AND status!='expired' LIMIT 15").bind(now).all(); // 15 x 63 chunks stays under R2's 1000 keys per delete
   if (results.length) {
     await env.FILES.delete(results.flatMap(keys));
     await env.DB.batch(results.map((t) => env.DB.prepare("UPDATE transfers SET status='expired' WHERE id=?").bind(t.id)));

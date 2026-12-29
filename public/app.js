@@ -267,7 +267,7 @@ function putChunk(id, n, data, onProgress) { // XHR, because fetch can't report 
   });
 }
 async function sendOne(blob, info, targets) {
-  if (blob.size > 100 * 1024 * 1024) throw new Error(`${info.name} is over 100 MB.`);
+  if (blob.size > 500 * 1024 * 1024) throw new Error(`${info.name} is over 500 MB.`);
   const id = toHex(crypto.getRandomValues(new Uint8Array(16)));
   const meta = await sealMeta(key, id, info);
   const { chunks } = await (await call("POST", "transfers", { id, targets, meta, size: blob.size })).json();
@@ -397,7 +397,8 @@ async function fetchBlobParts(t, onChunk) {
   const parts = [];
   for (let n = 0; n < t.chunks; n++) {
     onChunk?.(n);
-    parts.push(await open_(key, await (await call("GET", `transfers/${t.id}/${n}`)).arrayBuffer(), `${t.id}:${n}/${t.chunks}`));
+    // As a Blob, each piece can leave the page's own memory, which matters for big files on phones.
+    parts.push(new Blob([await open_(key, await (await call("GET", `transfers/${t.id}/${n}`)).arrayBuffer(), `${t.id}:${n}/${t.chunks}`)]));
   }
   if (!t.got.includes(me.id) && t.targets.includes(me.id)) { t.got.push(me.id); call("POST", `transfers/${t.id}/got`).catch(() => {}); }
   return parts;
@@ -435,7 +436,8 @@ async function view(file) {
   box.scrollTop = 0;
   const nothing = (why) => box.replaceChildren(el("div", { className: "plain" }, el("b", {}, why), el("p", {}, "Save it to open it in another app.")));
   try {
-    if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) await viewPdf(file, box, stops, () => shut);
+    if (/\.pdf$/i.test(file.name) && file.size > 100e6) nothing("This PDF is too big to preview.");
+    else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) await viewPdf(file, box, stops, () => shut);
     else if (file.type.startsWith("image/")) { const i = el("img", { alt: file.name, src: url() }); i.onerror = () => nothing("This image type can't be shown here."); box.replaceChildren(i); }
     else if (file.type.startsWith("video/")) { const v = el("video", { controls: true, playsInline: true, src: url() }); v.onerror = () => nothing("This video type can't be played here."); box.replaceChildren(v); }
     else if (file.type.startsWith("audio/")) box.replaceChildren(el("audio", { controls: true, src: url() }));
